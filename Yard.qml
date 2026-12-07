@@ -54,28 +54,33 @@ Flow {
           }
           SequentialAnimation {
             id: riseAnimation
-            PropertyAction { target: rise; property: "scaleNow"; value: 0.6 }
-            PauseAnimation { duration: Math.min(600, (stack.index * 3 + block.index) * 16) }
-            NumberAnimation { target: rise; property: "scaleNow"; to: 1; duration: Style.duration(260); easing.type: Easing.OutBack }
+            PropertyAction { target: rise; property: "scaleNow"; value: 0.94 }
+            PauseAnimation { duration: Style.duration(Math.min(240, (stack.index * 3 + block.index) * 12)) }
+            NumberAnimation { target: rise; property: "scaleNow"; to: 1; duration: Style.duration(200); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
           }
           Connections {
             target: yard
-            function onWaveChanged() { if (Style.duration(100) > 0) riseAnimation.restart() }
+            function onWaveChanged() {
+              if (Style.duration(100) > 0) riseAnimation.restart()
+              else rise.scaleNow = 1
+            }
           }
 
           // A halo around the ones that need a look: in trouble, or working hard.
           Rectangle {
+            id: halo
             anchors.fill: parent
             anchors.margins: -Style.space(3)
             radius: body.radius + Style.space(3)
             color: block.tint
             visible: (block.bad || block.hot) && yard.animate
-            opacity: 0
+            opacity: visible && Style.duration(100) === 0 ? 0.22 : 0
             SequentialAnimation on opacity {
-              running: (block.bad || block.hot) && yard.animate && Style.duration(100) > 0
+              running: halo.visible && Style.duration(100) > 0
               loops: Animation.Infinite
-              NumberAnimation { to: 0.38; duration: 700; easing.type: Easing.InOutSine }
-              NumberAnimation { to: 0.05; duration: 700; easing.type: Easing.InOutSine }
+              onRunningChanged: if (!running) halo.opacity = halo.visible ? 0.22 : 0
+              NumberAnimation { to: 0.38; duration: Style.duration(700); easing.type: Easing.InOutSine }
+              NumberAnimation { to: 0.05; duration: Style.duration(700); easing.type: Easing.InOutSine }
             }
           }
           Rectangle {

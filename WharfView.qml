@@ -145,16 +145,26 @@ Item {
   }
 
   function show(id) {
+    if (!svc || !svc.find(id)) return
     if (page === "detail" && detailId === id) return
-    go("detail")
+    var t = trail.slice()
+    t.push({ page: page, detailId: detailId, projectKey: projectKey })
+    trail = t
+    clearPage()
     detailId = id
     detailTab = "overview"
+    page = "detail"
     loadDetail()
   }
 
   function showProject(key) {
-    go("project")
+    if (!key || (page === "project" && projectKey === key)) return
+    var t = trail.slice()
+    t.push({ page: page, detailId: detailId, projectKey: projectKey })
+    trail = t
+    clearPage()
     projectKey = key
+    page = "project"
   }
 
   function loadDetail() {
@@ -178,26 +188,59 @@ Item {
     svc.query("engine", [], function(r) {
       root.enginesBusy = false
       if (r.ok && r.engines) root.engines = r.engines
+      else {
+        if (!root.engines) root.engines = []
+        if (root.svc) root.svc.actionError = r.error || "failed"
+      }
     })
   }
 
   // Docker's switches need root: they open a terminal where sudo asks. The rest answers here.
   function engineAnswer(r) {
     if (r.terminal) { closeRequested(); return }
-    if (!r.ok) svc.actionError = r.error || "failed"
+    if (!r.ok && svc) svc.actionError = r.error || "failed"
     loadEngines()
   }
   function setEngine(rt, sw) {
+    if (!svc) return
     svc.actionError = ""
     svc.query("engine-set", [rt, sw.key, sw.on ? "off" : "on"], engineAnswer)
   }
   function engineDo(rt, action) {
+    if (!svc) return
     if (action.sure && !sure("engine:" + rt + ":" + action.key)) return
     svc.query("engine-do", [rt, action.key], engineAnswer)
   }
   function useContext(name) {
+    if (!svc) return
     svc.actionError = ""
-    svc.query("engine-context", ["docker", name], function(r) { root.engineAnswer(r); root.svc.refresh() })
+    svc.query("engine-context", ["docker", name], function(r) { root.engineAnswer(r); if (root.svc) root.svc.refresh() })
+  }
+
+  function openTerm(rt, kind, id) {
+    if (!svc) return
+    svc.actionError = ""
+    svc.query("term", [rt, kind, id], function(r) {
+      if (r.ok) root.closeRequested()
+      else if (root.svc) root.svc.actionError = r.error || "failed"
+    })
+  }
+
+  function openComposeTerm(verb, rt, name) {
+    if (!svc) return
+    svc.compose(verb, rt, name, function(r) { if (r.ok) root.closeRequested() })
+  }
+
+  function openFolder(path) {
+    if (!svc) return
+    svc.openPath(path, function(r) { if (r.ok) root.closeRequested() })
+  }
+
+  function shortPath(path) {
+    var s = String(path || "")
+    var h = root.svc ? root.svc.home : ""
+    if (h && (s === h || s.indexOf(h + "/") === 0)) return "~" + s.slice(h.length)
+    return s
   }
 
   // First click arms, the second one within a few seconds runs it.
@@ -245,10 +288,11 @@ Item {
   readonly property var portList: {
     var out = [], seen = {}
     groupList.forEach(function(g) { g.containers.forEach(function(c) { c.ports.forEach(function(p) {
+      var pk = p.host + ":" + p.proto
       out.push({ host: p.host, container: p.container, proto: p.proto, local: p.local, c: c, clash: false })
-      if (root.isUp(c)) seen[p.host + p.proto] = (seen[p.host + p.proto] || 0) + 1
+      if (root.isUp(c)) seen[pk] = (seen[pk] || 0) + 1
     }) }) })
-    out.forEach(function(p) { p.clash = seen[p.host + p.proto] > 1 })
+    out.forEach(function(p) { p.clash = root.isUp(p.c) && (seen[p.host + ":" + p.proto] > 1) })
     out.sort(function(a, b) { return (root.isUp(b.c) ? 1 : 0) - (root.isUp(a.c) ? 1 : 0) || a.host - b.host })
     return out
   }
@@ -355,20 +399,22 @@ Item {
 
   // A log line as {text, level}: JSON lines are flattened to "event key=value", the level is guessed.
   function logEntry(line) {
-    var textOut = String(line), level = ""
+    var raw = String(line), textOut = raw, level = ""
     if (textOut.charAt(0) === "{") {
       try {
         var o = JSON.parse(textOut)
-        if (o && typeof o === "object") {
+        if (o && typeof o === "object" && !Array.isArray(o)) {
           level = String(o.level || o.severity || o.lvl || "").toLowerCase()
-          var head = o.event || o.message || o.msg || ""
+          var rawHead = o.event !== undefined ? o.event : (o.message !== undefined ? o.message : o.msg)
+          var head = rawHead == null ? "" : (typeof rawHead === "object" ? JSON.stringify(rawHead) : String(rawHead))
           var rest = []
           Object.keys(o).forEach(function(k) {
             if (["level", "severity", "lvl", "event", "message", "msg", "timestamp", "time", "ts"].indexOf(k) >= 0) return
             var v = o[k]
             rest.push(k + "=" + (typeof v === "object" ? JSON.stringify(v) : v))
           })
-          textOut = (head ? head + "  " : "") + rest.join(" ")
+          var flat = (head ? head + (rest.length ? "  " : "") : "") + rest.join(" ")
+          if (flat) textOut = flat
         }
       } catch (e) {}
     }
@@ -423,18 +469,26 @@ Item {
     if (!svc) return
     var list = okRuntimes()
     if (!diskRt || !list.some(function(r) { return r.key === diskRt })) diskRt = list.length ? list[0].key : ""
+    var needInv = diskTab !== "overview" && diskRt !== ""
+    var pending = 1 + (needInv ? 1 : 0)
     measuring = true
     var s = ++stamp
+    function doneOne() {
+      if (root.stamp !== s) return
+      pending--
+      if (pending <= 0) root.measuring = false
+    }
     svc.query("df", [], function(r) {
       if (root.stamp !== s) return
       root.disk = r.ok ? r.disk : null
-      if (root.diskTab === "overview") root.measuring = false
+      if (!r.ok && root.svc) root.svc.actionError = r.error || "failed"
+      doneOne()
     })
-    if (diskTab !== "overview" && diskRt) svc.query("inventory", [diskRt], function(r) {
+    if (needInv) svc.query("inventory", [diskRt], function(r) {
       if (root.stamp !== s) return
-      root.measuring = false
       root.inventory = r.ok ? r : null
-      if (!r.ok) root.svc.actionError = r.error || "failed"
+      if (!r.ok && root.svc) root.svc.actionError = r.error || "failed"
+      doneOne()
     })
   }
 
@@ -445,23 +499,27 @@ Item {
   }
 
   function prune(rt, kind) {
+    if (!svc || working !== "") return
     if (!sure("prune:" + rt + ":" + kind)) return
     working = "prune:" + rt + ":" + kind
     svc.query("prune", [rt, kind], function(r) {
       root.working = ""
-      if (!r.ok) { root.svc.actionError = r.error || "failed"; return }
+      if (!r.ok) { if (root.svc) root.svc.actionError = r.error || "failed"; return }
       root.say(r.reclaimed ? "Freed " + r.reclaimed : "Done")
-      root.svc.refresh()
+      if (root.svc) root.svc.refresh()
       if (root.page === "disk") root.measure()
     })
   }
 
   function removeThing(action, id, label) {
-    if (!sure(action + ":" + id)) return
-    working = action + ":" + id
-    svc.query(action, [diskRt, id], function(r) {
+    if (!svc || !diskRt || working !== "") return
+    var rt = diskRt
+    var key = action + ":" + rt + ":" + id
+    if (!sure(key)) return
+    working = key
+    svc.query(action, [rt, id], function(r) {
       root.working = ""
-      if (!r.ok) { root.svc.actionError = r.error || "failed"; return }
+      if (!r.ok) { if (root.svc) root.svc.actionError = r.error || "failed"; return }
       root.say("Removed " + label)
       if (root.page === "disk") root.measure()
     })
@@ -566,7 +624,7 @@ Item {
       add("copyName", "Copy name")
       add("copyId", "Copy ID")
       add("copyImage", "Copy image")
-      if (g && !g.standalone && !(page === "project" && projectKey === g.key)) add("project", "Go to " + g.name)
+      if (g && !g.standalone && !(page === "project" && projectKey === g.key)) add("project", "Go to " + String(g.name).slice(0, 40))
       if (!up) { line(); add("remove", "Remove", true) }
     } else if (g && menu.kind === "project") {
       var stopped = g.containers.some(function(x) { return !isUp(x) })
@@ -614,8 +672,8 @@ Item {
     if (c) {
       var name = c.name
       if (key === "open") show(c.id)
-      else if (key === "port") { svc.openPort(c.ports[0].host); closeRequested() }
-      else if (key === "logs" || key === "shell") { svc.query("term", [c.rt, key, c.id], function(r) {}); closeRequested() }
+      else if (key === "port") { if (c.ports && c.ports.length > 0) { svc.openPort(c.ports[0].host); closeRequested() } }
+      else if (key === "logs" || key === "shell") openTerm(c.rt, key, c.id)
       else if (key === "remove") svc.act("remove", c.rt, [c.id], function(r) { if (r.ok) root.say("Removed " + name) })
       else if (["start", "stop", "restart", "pause", "unpause", "kill"].indexOf(key) >= 0) svc.act(key, c.rt, [c.id])
       else if (key === "copyName") { svc.copy(c.name); say("Copied name") }
@@ -630,10 +688,9 @@ Item {
     else if (key === "restartAll") svc.act("restart", g.rt, ids(g, isUp))
     else if (key === "stopAll") svc.act("stop", g.rt, ids(g, isUp))
     else if (key === "composeLogs" || key === "pull" || key === "build") {
-      svc.compose(key === "composeLogs" ? "logs" : key, g.rt, g.name)
-      closeRequested()
+      openComposeTerm(key === "composeLogs" ? "logs" : key, g.rt, g.name)
     }
-    else if (key === "folder") { svc.openPath(g.workdir); closeRequested() }
+    else if (key === "folder") openFolder(g.workdir)
     else if (key === "copyProject") { svc.copy(g.name); say("Copied name") }
     else if (key === "removeStopped") {
       var label = g.name, dead = ids(g, function(x) { return !root.isUp(x) })
@@ -731,7 +788,7 @@ Item {
       model: chips.options
       Button {
         required property var modelData
-        text: modelData.t
+        text: UiText.sharedText(modelData.t)
         selected: chips.value === modelData.k
         fontSize: Style.font.bodySmall
         foreground: root.fg
@@ -783,8 +840,8 @@ Item {
       ParallelAnimation {
         running: ring.visible
         loops: Animation.Infinite
-        NumberAnimation { target: ring; property: "scale"; from: 1; to: 2.2; duration: 1100; easing.type: Easing.OutCubic }
-        NumberAnimation { target: ring; property: "opacity"; from: 0.8; to: 0; duration: 1100; easing.type: Easing.OutCubic }
+        NumberAnimation { target: ring; property: "scale"; from: 1; to: 2.2; duration: Style.duration(1100); easing.type: Easing.OutCubic }
+        NumberAnimation { target: ring; property: "opacity"; from: 0.8; to: 0; duration: Style.duration(1100); easing.type: Easing.OutCubic }
       }
     }
     Rectangle {
@@ -1038,7 +1095,7 @@ Item {
     property var c: null
     property var g: null
     property bool flat: false       // outside its project: say which one
-    readonly property bool busy: !!c && root.svc && !!root.svc.busyIds[c.id]
+    readonly property bool busy: !!c && !!root.svc && !!root.svc.busyIds[c.id]
     readonly property bool up: !!c && root.isUp(c)
     readonly property bool live: !!c && !!c.live
     readonly property var parts: c ? root.captionParts(c) : ({ first: "", second: "", badge: "", image: "" })
@@ -1166,26 +1223,26 @@ Item {
           visible: row.up && !!row.c && row.c.ports.length > 0
           iconText: "󰖟"
           tooltipText: row.c && row.c.ports.length ? "Open localhost:" + row.c.ports[0].host : ""
-          onClicked: { root.svc.openPort(row.c.ports[0].host); root.closeRequested() }
+          onClicked: if (row.c && row.c.ports.length) { root.svc.openPort(row.c.ports[0].host); root.closeRequested() }
         }
         IconButton {
           visible: !!row.c && row.c.state === "running"
           iconText: "󰏌"
           tooltipText: "Follow the logs in a terminal"
-          onClicked: { root.svc.query("term", [row.c.rt, "logs", row.c.id], function(r) {}); root.closeRequested() }
+          onClicked: if (row.c) root.openTerm(row.c.rt, "logs", row.c.id)
         }
         IconButton {
           visible: row.up
           iconText: "󰑐"
           tooltipText: "Restart"
           enabled: !row.busy
-          onClicked: root.svc.act("restart", row.c.rt, [row.c.id])
+          onClicked: if (row.c && root.svc) root.svc.act("restart", row.c.rt, [row.c.id])
         }
         IconButton {
           iconText: row.up ? "󰓛" : "󰐊"
           tooltipText: row.up ? "Stop" : "Start"
           enabled: !row.busy
-          onClicked: root.svc.act(row.up ? "stop" : "start", row.c.rt, [row.c.id])
+          onClicked: if (row.c && root.svc) root.svc.act(row.up ? "stop" : "start", row.c.rt, [row.c.id])
         }
       }
     }
@@ -1283,7 +1340,7 @@ Item {
             tooltipText: "Disk: clean up, images and volumes"
             foreground: root.fg
             fontFamily: root.fontFamily
-            enabled: root.svc && root.svc.ok
+            enabled: !!root.svc && root.svc.ok
             onClicked: root.go("disk")
           }
           PanelActionButton {
@@ -1336,7 +1393,7 @@ Item {
           width: parent.width
           spacing: Style.space(8)
           readonly property real cellWidth: (width - spacing) / 2
-          readonly property bool live: root.svc && root.svc.cpuHist.length > 0
+          readonly property bool live: !!root.svc && root.svc.cpuHist.length > 0
           StatTile {
             width: tiles.cellWidth
             label: "CPU"
@@ -1398,12 +1455,12 @@ Item {
 
       // ---------- Runtimes that don't answer ----------
       Column {
-        visible: root.page === "main" && root.svc && root.svc.seen
+        visible: root.page === "main" && !!root.svc && root.svc.seen
           && (root.svc.runtimes.length === 0 || root.svc.runtimes.some(function(r) { return !r.ok }) || root.counts.total === 0)
         width: parent.width
         spacing: Style.space(4)
         Note {
-          visible: root.svc && root.svc.runtimes.length === 0
+          visible: !!root.svc && root.svc.runtimes.length === 0
           width: parent.width
           text: "No Docker, Podman or nerdctl on this machine. Install one (omarchy install docker) and it shows up here."
         }
@@ -1416,7 +1473,7 @@ Item {
           }
         }
         Note {
-          visible: root.svc && root.svc.ok && root.counts.total === 0
+          visible: !!root.svc && root.svc.ok && root.counts.total === 0
           width: parent.width
           text: "No containers yet. Start one and it shows up here by itself."
         }
@@ -1424,7 +1481,7 @@ Item {
 
       // ---------- In progress: a build, a pull or a compose run, also from a terminal ----------
       Column {
-        visible: root.page === "main" && root.svc && root.svc.jobs.length > 0 && root.filterText === ""
+        visible: root.page === "main" && !!root.svc && root.svc.jobs.length > 0 && root.filterText === ""
         width: parent.width
         spacing: Style.space(2)
 
@@ -1457,7 +1514,8 @@ Item {
               font.pixelSize: Style.font.body
               RotationAnimation on rotation {
                 running: root.opened && jobRow.visible && Style.duration(100) > 0
-                from: 0; to: 360; duration: 1400; loops: Animation.Infinite
+                from: 0; to: 360; duration: Style.duration(1400); loops: Animation.Infinite
+                onRunningChanged: if (!running) jobGlyph.rotation = 0
               }
             }
             Column {
@@ -1765,7 +1823,7 @@ Item {
               anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
               BodyText { width: parent.width; text: shelfRow.modelData.name; opacity: 0.8; font.bold: true }
-              Caption { width: parent.width; elide: Text.ElideMiddle; text: shelfRow.doing === "up" ? "bringing up…" : String(shelfRow.modelData.workdir).replace(root.svc.home, "~") }
+              Caption { width: parent.width; elide: Text.ElideMiddle; text: shelfRow.doing === "up" ? "bringing up…" : root.shortPath(shelfRow.modelData.workdir) }
             }
             Btn {
               id: shelfUp
@@ -1784,7 +1842,7 @@ Item {
 
       // ---------- Recent: what started, stopped and crashed ----------
       Column {
-        visible: root.page === "main" && root.svc && root.svc.events.length > 0 && root.filterText === ""
+        visible: root.page === "main" && !!root.svc && root.svc.events.length > 0 && root.filterText === ""
         width: parent.width
         spacing: Style.space(4)
 
@@ -1794,7 +1852,7 @@ Item {
           Head { id: recentHead; anchors.left: parent.left; anchors.right: recentAll.left; text: "RECENT" }
           Text {
             id: recentAll
-            visible: root.svc && root.svc.events.length > 3
+            visible: !!root.svc && root.svc.events.length > 3
             anchors.right: parent.right
             anchors.verticalCenter: recentHead.verticalCenter
             text: "ALL ›"
@@ -1815,7 +1873,7 @@ Item {
 
       // ---------- Footer: the runtimes, stop everything, the terminal UI ----------
       Item {
-        visible: root.page === "main" && root.svc && root.svc.ok
+        visible: root.page === "main" && !!root.svc && root.svc.ok
         width: parent.width
         implicitHeight: Math.max(runtimeText.implicitHeight, footButtons.implicitHeight)
         Caption {
@@ -1843,7 +1901,13 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             iconText: "󰆍"
             tooltipText: "Open lazydocker"
-            onClicked: { root.svc.query("tui", [], function(r) { if (!r.ok) root.svc.actionError = r.error }); root.closeRequested() }
+            onClicked: if (root.svc) {
+              root.svc.actionError = ""
+              root.svc.query("tui", [], function(r) {
+                if (r.ok) root.closeRequested()
+                else if (root.svc) root.svc.actionError = r.error || "failed"
+              })
+            }
           }
         }
       }
@@ -1949,7 +2013,7 @@ Item {
             text: "Pull"
             tooltipText: "Fetch newer images, in a terminal"
             enabled: !!projectActions.g && projectActions.g.compose
-            onClicked: { root.svc.compose("pull", projectActions.g.rt, projectActions.g.name); root.closeRequested() }
+            onClicked: if (projectActions.g) root.openComposeTerm("pull", projectActions.g.rt, projectActions.g.name)
           }
           Btn {
             width: projectActions.cellWidth
@@ -1957,7 +2021,7 @@ Item {
             text: "Rebuild"
             tooltipText: "compose up -d --build, in a terminal"
             enabled: !!projectActions.g && projectActions.g.compose
-            onClicked: { root.svc.compose("build", projectActions.g.rt, projectActions.g.name); root.closeRequested() }
+            onClicked: if (projectActions.g) root.openComposeTerm("build", projectActions.g.rt, projectActions.g.name)
           }
           Btn {
             width: projectActions.cellWidth
@@ -1965,14 +2029,14 @@ Item {
             text: "Logs"
             tooltipText: "All services together, in a terminal"
             enabled: !!projectActions.g && projectActions.g.total > 0
-            onClicked: { root.svc.compose("logs", projectActions.g.rt, projectActions.g.name); root.closeRequested() }
+            onClicked: if (projectActions.g) root.openComposeTerm("logs", projectActions.g.rt, projectActions.g.name)
           }
           Btn {
             width: projectActions.cellWidth
             iconText: "󰝰"
             text: "Folder"
             enabled: !!projectActions.g && projectActions.g.workdir !== ""
-            onClicked: { root.svc.openPath(projectActions.g.workdir); root.closeRequested() }
+            onClicked: if (projectActions.g) root.openFolder(projectActions.g.workdir)
           }
         }
 
@@ -1992,8 +2056,8 @@ Item {
             Btn {
               required property var modelData
               iconText: "󰖟"
-              text: modelData.name + " :" + modelData.host
-              onClicked: { root.svc.openPort(modelData.host); root.closeRequested() }
+              text: UiText.sharedText(modelData.name) + " :" + modelData.host
+              onClicked: { if (root.svc) root.svc.openPort(modelData.host); root.closeRequested() }
             }
           }
         }
@@ -2024,7 +2088,7 @@ Item {
             anchors.rightMargin: Style.space(8)
             anchors.verticalCenter: parent.verticalCenter
             elide: Text.ElideMiddle
-            text: projectPage.g ? String(projectPage.g.workdir).replace(root.svc.home, "~") : ""
+            text: projectPage.g ? root.shortPath(projectPage.g.workdir) : ""
           }
           Btn {
             id: forgetButton
@@ -2033,7 +2097,11 @@ Item {
             tooltipText: "Takes it off the shelf. Nothing on disk changes."
             onClicked: {
               var g = projectPage.g
-              root.svc.query("forget", [g.rt, g.name], function(r) { root.svc.refresh() })
+              if (!g || !root.svc) return
+              root.svc.query("forget", [g.rt, g.name], function(r) {
+                if (!r.ok && root.svc) root.svc.actionError = r.error || "failed"
+                if (root.svc) root.svc.refresh()
+              })
             }
           }
         }
@@ -2045,7 +2113,7 @@ Item {
         readonly property var c: root.detail
         readonly property bool up: !!c && root.isUp(c)
         readonly property bool live: !!c && !!c.live
-        readonly property bool busy: !!c && root.svc && !!root.svc.busyIds[c.id]
+        readonly property bool busy: !!c && !!root.svc && !!root.svc.busyIds[c.id]
         readonly property color tint: root.stateColor(c)
         visible: root.page === "detail" && !!c
         width: parent.width
@@ -2062,13 +2130,13 @@ Item {
             visible: detailPage.up && !!detailPage.c && detailPage.c.ports.length > 0
             iconText: "󰖟"
             tooltipText: detailPage.c && detailPage.c.ports.length ? "Open localhost:" + detailPage.c.ports[0].host : ""
-            onClicked: { root.svc.openPort(detailPage.c.ports[0].host); root.closeRequested() }
+            onClicked: if (detailPage.c && detailPage.c.ports.length && root.svc) { root.svc.openPort(detailPage.c.ports[0].host); root.closeRequested() }
           }
           IconButton {
             visible: !!detailPage.c && detailPage.c.project !== ""
             iconText: "󰙅"
-            tooltipText: detailPage.c ? "Project " + detailPage.c.project : ""
-            onClicked: root.showProject(detailPage.c.rt + ":" + detailPage.c.project)
+            tooltipText: detailPage.c ? UiText.sharedText("Project " + detailPage.c.project) : ""
+            onClicked: if (detailPage.c) root.showProject(detailPage.c.rt + ":" + detailPage.c.project)
           }
         }
 
@@ -2109,7 +2177,7 @@ Item {
             text: "Shell"
             tooltipText: "A shell inside the container, in a terminal"
             enabled: !!detailPage.c && detailPage.c.state === "running"
-            onClicked: { root.svc.query("term", [detailPage.c.rt, "shell", detailPage.c.id], function(r) {}); root.closeRequested() }
+            onClicked: if (detailPage.c) root.openTerm(detailPage.c.rt, "shell", detailPage.c.id)
           }
           Btn {
             readonly property string key: detailPage.c ? "remove:" + detailPage.c.id : ""
@@ -2297,13 +2365,13 @@ Item {
               CursorSurface {
                 id: mountRow
                 required property var modelData
-                readonly property bool folder: modelData.type === "bind"
+                readonly property bool folder: modelData.type === "bind" && modelData.isDir !== false
                 width: parent.width
                 foreground: root.fg
                 hasCursor: folder && mountMouse.containsMouse
                 implicitHeight: mountText.implicitHeight + Style.space(8)
                 MouseArea { id: mountMouse; anchors.fill: parent; hoverEnabled: true; enabled: mountRow.folder; cursorShape: Qt.PointingHandCursor
-                  onClicked: { root.svc.openPath(mountRow.modelData.source); root.closeRequested() } }
+                  onClicked: root.openFolder(mountRow.modelData.source) }
                 Glyph { id: mountGlyph; anchors.left: parent.left; anchors.leftMargin: Style.space(8); anchors.verticalCenter: parent.verticalCenter
                   text: mountRow.folder ? "󰉋" : "󰋊"; color: root.muted; font.pixelSize: Style.font.body }
                 Row {
@@ -2315,7 +2383,7 @@ Item {
                   anchors.verticalCenter: parent.verticalCenter
                   spacing: Style.space(8)
                   Caption { id: mountSource; color: root.fg; width: Math.min(implicitWidth, parent.width * 0.62); elide: Text.ElideMiddle
-                    text: String(mountRow.modelData.source).replace(root.svc.home, "~") }
+                    text: root.shortPath(mountRow.modelData.source) }
                   Caption { width: parent.width - mountSource.width - parent.spacing; elide: Text.ElideMiddle; text: "→ " + mountRow.modelData.dest }
                 }
               }
@@ -2395,7 +2463,7 @@ Item {
               IconButton {
                 iconText: "󰏌"
                 tooltipText: "Follow in a terminal"
-                onClicked: { root.svc.query("term", [detailPage.c.rt, "logs", detailPage.c.id], function(r) {}); root.closeRequested() }
+                onClicked: if (detailPage.c) root.openTerm(detailPage.c.rt, "logs", detailPage.c.id)
               }
             }
           }
@@ -2619,7 +2687,7 @@ Item {
             visible: root.diskTab !== "overview" && root.okRuntimes().length > 1
             options: root.okRuntimes().map(function(r) { return { k: r.key, t: r.name } })
             value: root.diskRt
-            onPicked: function(k) { root.diskRt = k; root.inventory = null; root.measure() }
+            onPicked: function(k) { root.diskRt = k; root.confirm = ""; root.inventory = null; root.measure() }
           }
         }
 
@@ -2642,7 +2710,7 @@ Item {
             Head {
               width: parent.width
               visible: Object.keys(root.disk || {}).length > 1
-              text: diskBox.entry ? String(diskBox.entry.name).toUpperCase() : ""
+              text: diskBox.entry ? UiText.sharedText(String(diskBox.entry.name).toUpperCase()) : ""
             }
 
             Repeater {
@@ -2813,12 +2881,12 @@ Item {
           SettingRow {
             label: "Count"
             hint: "The number of running containers next to the icon"
-            Switch { checked: root.svc ? root.svc.barCount : true; onToggled: root.svc.setSetting("barCount", !root.svc.barCount) }
+            Switch { checked: root.svc ? root.svc.barCount : true; onToggled: if (root.svc) root.svc.setSetting("barCount", !root.svc.barCount) }
           }
           SettingRow {
             label: "Load graph"
             hint: "A small CPU graph next to the icon. Measures every few seconds while containers run, also with the panel closed."
-            Switch { checked: root.svc ? root.svc.barLoad : false; onToggled: root.svc.setSetting("barLoad", !root.svc.barLoad) }
+            Switch { checked: root.svc ? root.svc.barLoad : false; onToggled: if (root.svc) root.svc.setSetting("barLoad", !root.svc.barLoad) }
           }
 
           PanelSeparator { foreground: root.fg }
@@ -2826,7 +2894,7 @@ Item {
           SettingRow {
             label: "Notifications"
             hint: "When a container crashes, fails its health check, recovers or runs out of memory"
-            Switch { checked: root.svc ? root.svc.notify : true; onToggled: root.svc.setSetting("notify", !root.svc.notify) }
+            Switch { checked: root.svc ? root.svc.notify : true; onToggled: if (root.svc) root.svc.setSetting("notify", !root.svc.notify) }
           }
 
           PanelSeparator { foreground: root.fg }
@@ -2912,7 +2980,7 @@ Item {
 
       // ---------- Messages from the last action ----------
       Caption {
-        visible: root.svc && (root.svc.actionError !== "" || root.notice !== "")
+        visible: !!root.svc && (root.svc.actionError !== "" || root.notice !== "")
         width: parent.width
         wrapMode: Text.WordWrap
         elide: Text.ElideNone
@@ -2941,16 +3009,18 @@ Item {
     id: eventRow
     property var e: ({})
     readonly property bool trouble: e.kind === "crashed" || e.kind === "unhealthy" || e.kind === "oom"
+    readonly property bool clickable: !!root.svc && !!e.id && !!root.svc.find(e.id)
     width: parent ? parent.width : 0
     foreground: root.fg
-    hasCursor: eventMouse.containsMouse
+    hasCursor: clickable && eventMouse.containsMouse
     implicitHeight: evText.implicitHeight + Style.space(8)
     MouseArea {
       id: eventMouse
       anchors.fill: parent
       hoverEnabled: true
+      enabled: eventRow.clickable
       cursorShape: Qt.PointingHandCursor
-      onClicked: if (root.svc.find(eventRow.e.id)) root.show(eventRow.e.id)
+      onClicked: root.show(eventRow.e.id)
     }
     Glyph {
       id: evGlyph
@@ -2986,7 +3056,7 @@ Item {
     property color tint: root.fg
     property string action: ""
     property string target: ""
-    readonly property string key: action + ":" + target
+    readonly property string key: action + ":" + root.diskRt + ":" + target
     readonly property bool armed: root.confirm === key
     width: parent ? parent.width : 0
     implicitHeight: thingText.implicitHeight + Style.space(10)
@@ -3043,6 +3113,7 @@ Item {
     x: root.menu ? Math.max(Style.space(4), Math.min(root.width - width - Style.space(4), root.menu.x)) : 0
     y: root.menu ? Math.max(roomTop + Style.space(4), Math.min(roomBottom - height - Style.space(4), root.menu.y)) : 0
     radius: Style.cornerRadius
+    clip: true
     color: Commons.Color.popups.background
     borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Style.normalBorderWidth)
     padding: Style.spacing.sm
@@ -3085,7 +3156,7 @@ Item {
             id: menuRow
             visible: !menuEntry.line
             width: parent.width
-            text: menuEntry.line ? "" : (menuEntry.armed ? "Sure? " + menuEntry.modelData.text : menuEntry.modelData.text)
+            text: menuEntry.line ? "" : UiText.sharedText(menuEntry.armed ? "Sure? " + menuEntry.modelData.text : menuEntry.modelData.text)
             highlighted: menuEntry.armed || root.menuIndex === menuEntry.index
             onTriggered: root.runMenu(menuEntry.modelData.key)
             onHoveredChanged: if (hovered) root.menuIndex = -1

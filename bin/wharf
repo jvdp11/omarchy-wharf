@@ -42,18 +42,22 @@ argv list; nothing goes through a shell.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
 import random
 import re
+import select
 import shutil
 import stat
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.parse
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -61,6 +65,7 @@ from pathlib import Path
 RUNTIMES = (("docker", "Docker"), ("podman", "Podman"), ("nerdctl", "containerd"))
 TIMEOUT = 8.0
 MAX_OUT = 8 * 1024 * 1024
+MAX_LOG_READ = 4 * 1024 * 1024
 HISTORY = 40                 # stats samples kept per container
 EVENTS_KEEP = 60
 RELIST_EVERY = 30.0          # seconds between listings when no event arrives
@@ -70,11 +75,18 @@ MAX_TEXT = 200
 ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
 IMAGE_RE = re.compile(r"^(sha256:)?[0-9a-f]{12,64}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$")
-SECRET_RE = re.compile(r"PASS|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE|AUTH|DSN|_URL$|_URI$", re.I)
+SECRET_RE = re.compile(
+    r"PASS|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE|AUTH|DSN|COOKIE|JWT|BEARER|CERT|SIGNING|CONNECTION_STR|_URL$|_URI$",
+    re.I,
+)
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "omarchy-wharf"
 SHELF_FILE = STATE_DIR / "projects.json"
 SHELF_MAX = 60
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f]")
+ANSI_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+CTRL_OR_BIDI_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 SIZE_RE = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*([A-Za-z]*)")
 UNITS = {"": 1, "b": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12,
          "kib": 1024, "mib": 1024 ** 2, "gib": 1024 ** 3, "tib": 1024 ** 4}
@@ -97,6 +109,65 @@ def run(cmd: list[str], timeout: float = TIMEOUT) -> tuple[int, str, str]:
             p.stderr[:65536].decode("utf-8", "replace"))
 
 
+def read_logs_bounded(cmd: list[str], timeout: float = TIMEOUT, keep: int = 512 * 1024,
+                      max_read: int = MAX_LOG_READ) -> tuple[int | None, bytes]:
+    """Run a logs command while keeping only the last `keep` bytes and capping total RAM."""
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    except OSError:
+        return None, b""
+    buf = bytearray()
+    total = 0
+    deadline = time.monotonic() + timeout
+    truncated = False
+    try:
+        assert p.stdout is not None
+        fd = p.stdout.fileno()
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                p.kill()
+                p.wait()
+                return None, b""
+            ready, _, _ = select.select([fd], [], [], rem)
+            if not ready:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            buf.extend(chunk)
+            if len(buf) > keep * 2:
+                del buf[:-keep]
+            if total >= max_read:
+                truncated = True
+                p.terminate()
+                break
+        if p.stdout:
+            p.stdout.close()
+        rem = max(0.2, deadline - time.monotonic())
+        try:
+            rc = p.wait(timeout=rem)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            return (0 if truncated else None), bytes(buf[-keep:])
+        return (0 if truncated else rc), bytes(buf[-keep:])
+    except OSError:
+        try:
+            p.kill()
+            p.wait()
+        except OSError:
+            pass
+        return None, b""
+    finally:
+        if p.stdout and not p.stdout.closed:
+            try:
+                p.stdout.close()
+            except OSError:
+                pass
+
+
 def die_with_parent():
     """In a child, before exec: end it when this process goes, however that happens.
     An event stream that never prints would otherwise outlive the panel."""
@@ -111,12 +182,40 @@ def text(value, limit: int = MAX_TEXT) -> str:
     return ANSI_RE.sub("", str(value if value is not None else ""))[:limit]
 
 
+def finite_float(value, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) else default
+
+
+def safe_int(value, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_abs_path(value, limit: int = 400) -> str:
+    if not isinstance(value, str):
+        return ""
+    if not value.startswith("/") or len(value) > limit or CTRL_OR_BIDI_RE.search(value):
+        return ""
+    return value
+
+
 def parse_size(value) -> float:
     """'12.5MiB' or '1.2GB (50%)' -> bytes; anything else -> 0."""
     m = SIZE_RE.match(str(value or ""))
     if not m:
         return 0.0
-    return float(m.group(1)) * UNITS.get(m.group(2).lower(), 1)
+    v = finite_float(m.group(1), 0.0) * UNITS.get(m.group(2).lower(), 1)
+    return v if math.isfinite(v) and v >= 0 else 0.0
 
 
 def parse_percent(value) -> float:
@@ -188,7 +287,9 @@ class Runtime:
         try:
             data = json.loads(out)
         except ValueError:
-            return [] if rc != 0 else None
+            return None
+        if not isinstance(data, list):
+            return None
         return [c for c in (normalise(self.key, d) for d in data if isinstance(d, dict)) if c]
 
     def stats(self) -> dict[str, dict]:
@@ -246,18 +347,16 @@ def normalise(rt: str, d: dict) -> dict | None:
     mounts = []
     for m in (d.get("Mounts") or [])[:12]:
         if isinstance(m, dict):
-            mounts.append({"type": text(m.get("Type"), 12),
-                           "source": text(m.get("Name") if m.get("Type") == "volume" else m.get("Source"), 300),
-                           "dest": text(m.get("Destination"), 300)})
+            mtype = text(m.get("Type"), 12)
+            src = text(m.get("Name") if mtype == "volume" else m.get("Source"), 300)
+            is_dir = bool(mtype == "bind" and safe_abs_path(src, 300) and os.path.isdir(src))
+            mounts.append({"type": mtype, "source": src, "dest": text(m.get("Destination"), 300), "isDir": is_dir})
     restart = host.get("RestartPolicy") if isinstance(host.get("RestartPolicy"), dict) else {}
-    try:
-        exit_code = int(st.get("ExitCode") or 0)
-        restarts = int(d.get("RestartCount") or 0)
-    except (TypeError, ValueError):
-        exit_code, restarts = 0, 0
-    workdir = text(labels.get("com.docker.compose.project.working_dir"), 400)
+    exit_code = safe_int(st.get("ExitCode"), 0)
+    restarts = safe_int(d.get("RestartCount"), 0)
+    workdir = safe_abs_path(labels.get("com.docker.compose.project.working_dir"), 400)
     files = [f for f in str(labels.get("com.docker.compose.project.config_files") or "").split(",")
-             if f.startswith("/") and "\x00" not in f][:8]
+             if safe_abs_path(f, 400)][:8]
     nets = net.get("Networks") if isinstance(net.get("Networks"), dict) else {}
     ip = ""
     for n in nets.values():
@@ -265,10 +364,7 @@ def normalise(rt: str, d: dict) -> dict | None:
             ip = text(n["IPAddress"], 45)
             break
     args = d.get("Args") if isinstance(d.get("Args"), list) else []
-    try:
-        limit = float(host.get("Memory") or 0)
-    except (TypeError, ValueError):
-        limit = 0.0
+    limit = max(0.0, finite_float(host.get("Memory"), 0.0))
     return {
         "rt": rt, "id": cid,
         "name": text(str(d.get("Name") or "").lstrip("/"), 120) or cid[:12],
@@ -360,7 +456,7 @@ def parse_stats(out: str) -> dict[str, dict]:
 
 def load_shelf() -> dict:
     try:
-        data = json.loads(SHELF_FILE.read_text())
+        data = json.loads(SHELF_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     out = {}
@@ -368,21 +464,54 @@ def load_shelf() -> dict:
         for key, v in list(data.items())[:SHELF_MAX]:
             if (isinstance(v, dict) and NAME_RE.match(str(v.get("name") or ""))
                     and str(v.get("rt")) in dict(RUNTIMES) and isinstance(v.get("files"), list)):
-                files = [f for f in v["files"] if isinstance(f, str) and f.startswith("/")][:8]
-                wd = v.get("workdir") if isinstance(v.get("workdir"), str) and v["workdir"].startswith("/") else ""
+                files = [f for f in v["files"] if safe_abs_path(f, 400)][:8]
+                wd = safe_abs_path(v.get("workdir"), 400)
                 out[v["rt"] + ":" + v["name"]] = {"rt": v["rt"], "name": v["name"], "workdir": wd, "files": files,
-                                                  "seen": float(v.get("seen") or 0)}
+                                                  "seen": max(0.0, finite_float(v.get("seen"), 0.0))}
     return out
 
 
 def save_shelf(shelf: dict):
+    tmp: Path | None = None
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = SHELF_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(shelf, indent=1) + "\n")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_DIR,
+                                         prefix=".projects-", suffix=".tmp", delete=False) as f:
+            tmp = Path(f.name)
+            f.write(json.dumps(shelf, indent=1, allow_nan=False) + "\n")
+        os.chmod(tmp, 0o600)
         os.replace(tmp, SHELF_FILE)
-    except OSError:
+        tmp = None
+    except (OSError, ValueError):
         pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def update_shelf(mutator) -> dict:
+    """Serialized load-modify-save of projects.json across --watch and action processes."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lock_path = STATE_DIR / ".projects.lock"
+        with open(lock_path, "a+") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                shelf = load_shelf()
+                before = json.dumps(shelf, sort_keys=True, allow_nan=False)
+                mutator(shelf)
+                if json.dumps(shelf, sort_keys=True, allow_nan=False) != before:
+                    save_shelf(shelf)
+                return shelf
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except (OSError, ValueError):
+        shelf = load_shelf()
+        mutator(shelf)
+        return shelf
 
 
 def projects_of(rows: list[dict]) -> dict:
@@ -437,8 +566,8 @@ def parse_event(rt: str, line: str) -> dict | None:
         code = int(attrs.get("exitCode") if attrs.get("exitCode") is not None else e.get("ContainerExitCode") or 0)
     except (TypeError, ValueError):
         code = 0
-    when = e.get("time") or 0
-    if not isinstance(when, (int, float)) or when <= 0:
+    when = e.get("time")
+    if isinstance(when, bool) or not isinstance(when, (int, float)) or not math.isfinite(when) or when <= 0:
         when = parse_time(e.get("Time") or e.get("time")) or time.time()
     return {"rt": rt, "id": cid, "name": text(attrs.get("name") or e.get("Name") or cid[:12], 120),
             "action": action, "exit": code, "t": float(when)}
@@ -461,6 +590,7 @@ class State:
         self.total_cpu: deque = deque(maxlen=HISTORY)
         self.total_mem: deque = deque(maxlen=HISTORY)
         self.events: deque = deque(maxlen=EVENTS_KEEP)
+        self.event_seq = 0
         self.intent: dict[str, float] = {}   # id -> when someone asked it to stop
         self.unhealthy: set[str] = set()
         self.stats_slow = False
@@ -494,11 +624,13 @@ class State:
             elif a == "destroy":
                 kind = "removed"
                 self.intent.pop(cid, None)
+                self.unhealthy.discard(cid)
             if kind:
                 last = self.events[0] if self.events else None
-                if not (last and last["id"] == cid and last["kind"] == kind and ev["t"] - last["t"] < 1):
-                    self.events.appendleft({"rt": ev["rt"], "id": cid, "name": ev["name"], "kind": kind,
-                                            "exit": ev["exit"] if kind == "crashed" else 0, "t": ev["t"]})
+                if not (last and last["id"] == cid and last["kind"] == kind and abs(ev["t"] - last["t"]) < 1):
+                    self.event_seq += 1
+                    self.events.appendleft({"seq": self.event_seq, "rt": ev["rt"], "id": cid, "name": ev["name"],
+                                            "kind": kind, "exit": ev["exit"] if kind == "crashed" else 0, "t": ev["t"]})
             self.relist = True
         self.wake.set()
 
@@ -519,11 +651,26 @@ class State:
             except OSError:
                 time.sleep(10)
                 continue
-            for line in p.stdout:
-                ev = parse_event(rt.key, line[:65536])
-                if ev:
-                    self.feed(ev)
-            p.wait()
+            try:
+                assert p.stdout is not None
+                while True:
+                    line = p.stdout.readline(65536)
+                    if not line:
+                        break
+                    if not line.endswith("\n"):
+                        # Drain oversized event line so it cannot consume unbounded RAM.
+                        while True:
+                            chunk = p.stdout.readline(65536)
+                            if not chunk or chunk.endswith("\n"):
+                                break
+                        continue
+                    ev = parse_event(rt.key, line)
+                    if ev:
+                        self.feed(ev)
+            finally:
+                if p.stdout:
+                    p.stdout.close()
+                p.wait()
             time.sleep(3)        # the daemon went away; the next listing notices
             with self.lock:
                 self.relist = True
@@ -536,21 +683,35 @@ class State:
         while True:
             with self.lock:
                 on = self.stats_on
-                running = on and any(c["state"] == "running" for c in self.containers)
+                slow = self.stats_slow
+                active_rts = {c["rt"] for c in self.containers if c["state"] == "running"} if on else set()
+                running = bool(active_rts)
             if not on:
+                with self.lock:
+                    if self.jobs:
+                        self.jobs = []
                 self.stats_wake.wait(timeout=60)
                 self.stats_wake.clear()
                 continue
             if running:
-                fresh: dict[str, dict] = {}
+                fresh: dict[tuple[str, str], dict] = {}
                 for rt in self.runtimes:
-                    if rt.ok and any(c["rt"] == rt.key and c["state"] == "running" for c in self.containers):
-                        fresh.update(rt.stats())
+                    if rt.ok and rt.key in active_rts:
+                        for cid, sample in rt.stats().items():
+                            fresh[(rt.key, cid)] = sample
                 self.take_stats(fresh)
-            changed = self.look_for_jobs()
+            # Only scan user CLI processes / buildx history while a panel is actually open.
+            if not slow:
+                changed = self.look_for_jobs()
+            else:
+                with self.lock:
+                    changed = bool(self.jobs)
+                    self.jobs = []
             if running or changed:
                 self.wake.set()
-            self.stats_wake.wait(timeout=6.0 if self.stats_slow else 1.0 if running else 2.0)
+            with self.lock:
+                wait_for = 6.0 if self.stats_slow else 1.0 if running else 2.0
+            self.stats_wake.wait(timeout=wait_for)
             self.stats_wake.clear()
 
     def look_for_jobs(self) -> bool:
@@ -570,11 +731,12 @@ class State:
             self.jobs = jobs
         return changed
 
-    def take_stats(self, fresh: dict[str, dict]):
+    def take_stats(self, fresh: dict):
         with self.lock:
             full: dict[str, dict] = {}
             for c in self.containers:
-                s = fresh.get(c["id"]) or fresh.get(c["id"][:12])
+                s = (fresh.get((c["rt"], c["id"])) or fresh.get((c["rt"], c["id"][:12]))
+                     or fresh.get(c["id"]) or fresh.get(c["id"][:12]))
                 if s and c["state"] == "running":
                     full[c["id"]] = s
             self.stats = full
@@ -591,32 +753,38 @@ class State:
     # -- listing and snapshot --
 
     def refresh(self):
+        with self.lock:
+            prev_by_rt: dict[str, list[dict]] = {}
+            for c in self.containers:
+                prev_by_rt.setdefault(c["rt"], []).append(c)
         merged: list[dict] = []
         for rt in self.runtimes:
             if not rt.ok and not rt.probe():
                 continue
             got = rt.list()
             if got is None:
+                # Transient inspect error while daemon is still ok: keep previous view.
+                if rt.ok:
+                    merged.extend(prev_by_rt.get(rt.key, []))
                 continue
             merged.extend(got)
         seen = projects_of(merged)
-        with self.lock:
-            self.containers = merged
-            known = {c["id"] for c in merged}
-            self.intent = {k: v for k, v in self.intent.items() if k in known}
-            # Remember where each compose project lives, so it can come back after a `down`.
-            # The file may have changed under us (forget), so read it again first.
-            shelf = load_shelf()
-            before = json.dumps(shelf, sort_keys=True)
-            now = time.time()
+        now = time.time()
+
+        def merge_shelf(shelf: dict):
             for key, proj in seen.items():
                 old = shelf.get(key, {})
                 shelf[key] = dict(proj, seen=old.get("seen", now) if now - old.get("seen", 0) < 3600 else now)
             for key in sorted(shelf, key=lambda k: shelf[k]["seen"])[:max(0, len(shelf) - SHELF_MAX)]:
                 del shelf[key]
+
+        shelf = update_shelf(merge_shelf)
+        with self.lock:
+            self.containers = merged
+            known = {c["id"] for c in merged}
+            self.intent = {k: v for k, v in self.intent.items() if k in known}
+            self.unhealthy = {k for k in self.unhealthy if k in known}
             self.shelf = shelf
-            if json.dumps(shelf, sort_keys=True) != before:
-                save_shelf(shelf)
         self.stats_wake.set()
 
     def snapshot(self) -> dict:
@@ -626,6 +794,10 @@ class State:
             if not live:
                 self.total_cpu.clear()
                 self.total_mem.clear()
+                if not self.stats_on:
+                    self.stats.clear()
+                    self.cpu_hist.clear()
+                    self.mem_hist.clear()
             rows = []
             for c in self.containers:
                 row = dict(c)
@@ -642,7 +814,7 @@ class State:
             shelf.sort(key=lambda p: -p["seen"])
             return build_snapshot(self.runtimes_info(), rows, list(self.events),
                                   list(self.total_cpu) if live else [], list(self.total_mem) if live else [],
-                                  shelf[:12], list(self.jobs) if self.stats_on else [])
+                                  shelf[:12], list(self.jobs) if (self.stats_on and not self.stats_slow) else [])
 
     def runtimes_info(self) -> list[dict]:
         return [{"key": r.key, "name": r.name, "ok": r.ok, "version": r.version, "error": r.error}
@@ -662,7 +834,7 @@ def build_snapshot(runtimes: list[dict], rows: list[dict], events: list[dict],
             "key": c["rt"] + ":" + c["project"], "rt": c["rt"], "name": c["project"],
             "standalone": not c["project"], "workdir": "", "compose": False, "containers": []})
         g["containers"].append(c)
-        if c["project"] and not g["compose"] and any(os.path.isfile(f) for f in c.get("files", [])):
+        if c["project"] and NAME_RE.match(c["project"]) and not g["compose"] and any(os.path.isfile(f) for f in c.get("files", [])):
             g["compose"] = True
         if c["workdir"] and not g["workdir"]:
             g["workdir"] = c["workdir"]
@@ -707,7 +879,7 @@ def is_bad(c: dict) -> bool:
 
 
 def emit(obj: dict):
-    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.write(json.dumps(obj, separators=(",", ":"), allow_nan=False) + "\n")
     sys.stdout.flush()
 
 
@@ -873,8 +1045,8 @@ def running_builds(rt: "Runtime") -> dict | None:
             continue
         if isinstance(d, dict) and str(d.get("status", "")).lower() == "running":
             count += 1
-            done += int(d.get("completed_steps") or 0)
-            total += int(d.get("total_steps") or 0)
+            done += max(0, safe_int(d.get("completed_steps"), 0))
+            total += max(0, safe_int(d.get("total_steps"), 0))
     return {"count": count, "done": done, "total": total}
 
 
@@ -933,13 +1105,13 @@ def demo_rows(tick: int, hist: dict) -> list[dict]:
         cid = f"{i + 1:02x}" * 32
         name = f"{project}-{service}-1" if project else image.split("/")[-1].split(":")[0]
         row = {"rt": "docker", "id": cid, "name": name, "image": image, "state": state, "health": health,
-               "exitCode": 137 if name == "ghost" else 0, "oom": False, "error": "",
+               "exitCode": 137 if service == "ghost" else 0, "oom": False, "error": "",
                "created": now - 86400 * 3, "started": now - 3600 * (i + 2), "finished": now - 86400 * 2,
                "restarts": 0, "restartPolicy": "unless-stopped" if project == "shop" else "no",
                "project": project, "service": service, "workdir": "/home/me/Work/" + project if project else "",
                "ports": [{"host": h, "container": c, "proto": "tcp", "local": False} for h, c in ports],
-               "mounts": [{"type": "volume", "source": name + "_data", "dest": "/data"},
-                          {"type": "bind", "source": "/home/me/Work/" + (project or "tools") + "/src", "dest": "/app"}],
+               "mounts": [{"type": "volume", "source": name + "_data", "dest": "/data", "isDir": False},
+                          {"type": "bind", "source": "/home/me/Work/" + (project or "tools") + "/src", "dest": "/app", "isDir": True}],
                "files": ["/home/me/Work/" + project + "/compose.yaml"] if project else [],
                "networks": [(project or "bridge") + ("_default" if project else "")], "ip": "172.20.0." + str(i + 2),
                "command": "docker-entrypoint.sh " + (service or name), "imageId": "sha256:" + cid, "limit": 2e9 if service == "worker" else 0}
@@ -1076,6 +1248,8 @@ def demo_action(args: list[str]) -> dict:
                   "description": "Off: images only change when you pull them"}],
              "facts": [{"k": "Storage", "v": "overlay · /home/me/.local/share/containers/storage"},
                        {"k": "Network", "v": "netavark"}, {"k": "Cgroups", "v": "systemd · v2"}]}]}
+    if name == "open-dir":
+        return {"ok": True, "error": ""}
     time.sleep(0.6)
     return {"ok": True, "error": "", "reclaimed": "1.2GB"}
 
@@ -1131,20 +1305,26 @@ def disk_usage(rt: Runtime) -> dict | None:
                 return int(str(v))
             except ValueError:
                 return 0
-        size = r.get("RawSize") if isinstance(r.get("RawSize"), (int, float)) else parse_size(r.get("Size"))
-        free = (r.get("RawReclaimable") if isinstance(r.get("RawReclaimable"), (int, float))
+        size = (max(0.0, finite_float(r.get("RawSize"), 0.0))
+                if isinstance(r.get("RawSize"), (int, float)) and not isinstance(r.get("RawSize"), bool)
+                else parse_size(r.get("Size")))
+        free = (max(0.0, finite_float(r.get("RawReclaimable"), 0.0))
+                if isinstance(r.get("RawReclaimable"), (int, float)) and not isinstance(r.get("RawReclaimable"), bool)
                 else parse_size(r.get("Reclaimable")))
         result[kind] = {"count": number(r.get("TotalCount")), "active": number(r.get("Active")),
-                        "size": float(size), "reclaim": min(float(free), float(size))}
+                        "size": size, "reclaim": min(free, size)}
     return result
 
 
 def details(rt: Runtime, cid: str) -> dict:
     rc, out, err = run([rt.bin, "inspect", "--type", "container", cid])
     try:
-        d = json.loads(out)[0]
-    except (ValueError, IndexError, TypeError):
+        parsed = json.loads(out)
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, list) or not parsed or not isinstance(parsed[0], dict):
         return {"ok": False, "error": short_error(err, rt.name)}
+    d = parsed[0]
     cfg = d.get("Config") if isinstance(d.get("Config"), dict) else {}
     st = d.get("State") if isinstance(d.get("State"), dict) else {}
     net = d.get("NetworkSettings") if isinstance(d.get("NetworkSettings"), dict) else {}
@@ -1161,12 +1341,12 @@ def details(rt: Runtime, cid: str) -> dict:
     hs = st.get("Health") or st.get("Healthcheck") or {}
     health = None
     if isinstance(hs, dict) and hs.get("Status"):
-        log = hs.get("Log") or []
+        log = hs.get("Log") if isinstance(hs.get("Log"), list) else []
         last = log[-1] if log and isinstance(log[-1], dict) else {}
         test = (cfg.get("Healthcheck") or {}).get("Test") if isinstance(cfg.get("Healthcheck"), dict) else None
-        health = {"status": text(hs.get("Status"), 20), "failing": int(hs.get("FailingStreak") or 0),
+        health = {"status": text(hs.get("Status"), 20), "failing": max(0, safe_int(hs.get("FailingStreak"), 0)),
                   "output": text(str(last.get("Output") or "").strip(), 500),
-                  "test": text(" ".join(str(t) for t in (test or [])[1:]), 200)}
+                  "test": text(" ".join(str(t) for t in (test or [])[1:]) if isinstance(test, list) else "", 200)}
     entry = cfg.get("Entrypoint") or []
     cmd = cfg.get("Cmd") or []
     return {"ok": True, "id": cid, "env": env, "networks": nets[:8], "health": health,
@@ -1212,7 +1392,11 @@ def inventory(rt: Runtime) -> dict:
             data = json.loads(out)
         except ValueError:
             return {"ok": False, "error": short_error(err, rt.name)}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": short_error(err, rt.name)}
         for i in data.get("Images") or []:
+            if not isinstance(i, dict):
+                continue
             name = str(i.get("Repository") or "<none>")
             tag = str(i.get("Tag") or "")
             unique = i.get("UniqueSize")
@@ -1220,36 +1404,55 @@ def inventory(rt: Runtime) -> dict:
                            "name": text(name + (":" + tag if tag and tag != "<none>" else ""), 160),
                            "size": parse_size(i.get("Size")),
                            "unique": parse_size(unique) if unique not in (None, "N/A") else -1,
-                           "used": int(str(i.get("Containers") or "0")) if str(i.get("Containers") or "0").isdigit() else 0,
+                           "used": max(0, safe_int(i.get("Containers"), 0)),
                            "age": text(str(i.get("CreatedSince") or "").replace(" ago", ""), 30)})
         for v in data.get("Volumes") or []:
-            labels = str(v.get("Labels") or "")
-            m = re.search(r"com\.docker\.compose\.project=([^,]+)", labels)
+            if not isinstance(v, dict):
+                continue
+            raw_labels = v.get("Labels")
+            if isinstance(raw_labels, dict):
+                proj = str(raw_labels.get("com.docker.compose.project") or "")
+                anon = "com.docker.volume.anonymous" in raw_labels
+            else:
+                labels = str(raw_labels or "")
+                m = re.search(r"com\.docker\.compose\.project=([^,]+)", labels)
+                proj = m.group(1) if m else ""
+                anon = "com.docker.volume.anonymous" in labels
             volumes.append({"name": text(v.get("Name"), 255), "size": parse_size(v.get("Size")),
-                            "links": int(str(v.get("Links") or "0")) if str(v.get("Links") or "0").isdigit() else 0,
-                            "project": text(m.group(1), 80) if m else "",
-                            "anonymous": "com.docker.volume.anonymous" in labels})
+                            "links": max(0, safe_int(v.get("Links"), 0)),
+                            "project": text(proj, 80),
+                            "anonymous": anon})
     else:
         rc, out, err = run([rt.bin, "images", "--format", "json"], timeout=60)
         try:
             data = json.loads(out or "[]")
         except ValueError:
             return {"ok": False, "error": short_error(err, rt.name)}
+        if not isinstance(data, list):
+            return {"ok": False, "error": short_error(err, rt.name)}
         for i in data:
-            names = i.get("Names") or ["<none>"]
+            if not isinstance(i, dict):
+                continue
+            names = i.get("Names") if isinstance(i.get("Names"), list) and i.get("Names") else ["<none>"]
             images.append({"id": text(i.get("Id"), 80), "name": text(names[0], 160),
-                           "size": float(i.get("Size") or 0), "unique": -1,
-                           "used": int(i.get("Containers") or 0), "age": text(i.get("CreatedSince") or "", 30)})
+                           "size": max(0.0, finite_float(i.get("Size"), 0.0)), "unique": -1,
+                           "used": max(0, safe_int(i.get("Containers"), 0)), "age": text(i.get("CreatedSince") or "", 30)})
         rc, out, _ = run([rt.bin, "volume", "ls", "--format", "json"], timeout=30)
         try:
             vols = json.loads(out or "[]")
         except ValueError:
             vols = []
-        rc, used, _ = run([rt.bin, "ps", "-a", "--format", "{{.Mounts}}"], timeout=30)
+        if not isinstance(vols, list):
+            vols = []
+        used_vols, used_ok = podman_used_volumes(rt)
         for v in vols:
+            if not isinstance(v, dict):
+                continue
             labels = v.get("Labels") if isinstance(v.get("Labels"), dict) else {}
             name = str(v.get("Name") or "")
-            volumes.append({"name": text(name, 255), "size": -1, "links": 1 if name and name in used else 0,
+            # When container mounts could not be checked, treat volumes as in-use rather than orphan.
+            links = 1 if (not used_ok or (name and name in used_vols)) else 0
+            volumes.append({"name": text(name, 255), "size": -1, "links": links,
                             "project": text(labels.get("com.docker.compose.project") or
                                             labels.get("io.podman.compose.project") or "", 80),
                             "anonymous": bool(v.get("Anonymous"))})
@@ -1263,6 +1466,33 @@ def inventory(rt: Runtime) -> dict:
             "images": images[:80], "volumes": volumes[:80]}
 
 
+def podman_used_volumes(rt: Runtime) -> tuple[set[str], bool]:
+    """Exact names of volumes mounted by any Podman container; (set, ok)."""
+    rc, out, _ = run([rt.bin, "ps", "-a", "--format", "json"], timeout=30)
+    if rc != 0:
+        return set(), False
+    try:
+        rows = json.loads(out or "[]")
+    except ValueError:
+        return set(), False
+    if not isinstance(rows, list):
+        return set(), False
+    used: set[str] = set()
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        mounts = r.get("Mounts")
+        if isinstance(mounts, list):
+            for m in mounts:
+                if isinstance(m, str) and m:
+                    used.add(m)
+                elif isinstance(m, dict):
+                    for k in ("Name", "Source"):
+                        if isinstance(m.get(k), str) and m[k]:
+                            used.add(m[k])
+    return used, True
+
+
 def find_project(rt: Runtime, name: str) -> dict:
     """Where a compose project lives: from its containers' labels, else from the remembered ones."""
     rows = rt.list() or []
@@ -1271,9 +1501,10 @@ def find_project(rt: Runtime, name: str) -> dict:
 
 
 def launch_terminal(title: str, cmd: list[str]) -> bool:
+    safe_title = text(title, 80).replace("\n", " ").strip() or "Wharf"
     launcher = shutil.which("omarchy-launch-tui")
     if launcher:
-        argv = [launcher, "--app-id=org.omarchy.wharf", "--title=" + title] + cmd
+        argv = [launcher, "--app-id=org.omarchy.wharf", "--title=" + safe_title] + cmd
     elif shutil.which("xdg-terminal-exec"):
         argv = ["xdg-terminal-exec"] + cmd
     else:
@@ -1386,8 +1617,20 @@ def docker_engine(rt: Runtime) -> dict:
     plugins = {str(p.get("Name")): str(p.get("Version") or "").lstrip("v")
                for p in ((info.get("ClientInfo") or {}).get("Plugins") or []) if isinstance(p, dict)}
     try:
-        auths = json.loads((Path.home() / ".docker/config.json").read_text()).get("auths") or {}
-        logins = sorted(str(k) for k in auths)[:6] if isinstance(auths, dict) else []
+        cfg_path = Path(os.environ.get("DOCKER_CONFIG") or (Path.home() / ".docker")) / "config.json"
+        with open(cfg_path, "rb") as f:
+            raw_cfg = f.read(256 * 1024)
+        parsed_cfg = json.loads(raw_cfg.decode("utf-8", "replace"))
+        auths = parsed_cfg.get("auths") if isinstance(parsed_cfg, dict) else {}
+        logins = []
+        if isinstance(auths, dict):
+            for k in sorted(str(x) for x in auths)[:6]:
+                if "://" in k:
+                    u = urllib.parse.urlsplit(k)
+                    host = u.hostname or k
+                    logins.append(text(host + (f":{u.port}" if u.port else ""), 80))
+                else:
+                    logins.append(text(k.rsplit("@", 1)[-1], 80))
     except (OSError, ValueError, AttributeError):
         logins = []
     mirrors = (info.get("RegistryConfig") or {}).get("Mirrors") or []
@@ -1396,9 +1639,9 @@ def docker_engine(rt: Runtime) -> dict:
         warnings.append("daemon.json cannot be read as JSON, so its switches are hidden. Fix it with Edit.")
     return {
         "ok": True, "rt": rt.key, "name": rt.name, "version": text(info.get("ServerVersion"), 40),
-        "local": local, "state": active if local else "remote" if current["endpoint"].startswith(("tcp:", "ssh:")) else "running",
+        "local": local, "state": active if local else "remote" if current["endpoint"].startswith(("tcp:", "ssh:", "http:", "https:")) else "running",
         "summary": "%d containers · %d running · %d images" % (
-            int(info.get("Containers") or 0), int(info.get("ContainersRunning") or 0), int(info.get("Images") or 0)),
+            safe_int(info.get("Containers"), 0), safe_int(info.get("ContainersRunning"), 0), safe_int(info.get("Images"), 0)),
         "switches": switches, "actions": actions, "warnings": warnings,
         "contexts": contexts if len(contexts) > 1 else [],
         "facts": facts_of([
@@ -1423,11 +1666,16 @@ def podman_engine(rt: Runtime) -> dict:
         info = json.loads(out) if out.strip() else {}
     except ValueError:
         info = {}
-    host, store = (info.get("host") or {}), (info.get("store") or {})
-    if rc != 0 or not isinstance(host, dict) or not isinstance(store, dict):
+    if not isinstance(info, dict):
+        info = {}
+    host = info.get("host") if isinstance(info.get("host"), dict) else None
+    store = info.get("store") if isinstance(info.get("store"), dict) else None
+    if rc != 0 or host is None or store is None:
         return {"ok": False, "rt": rt.key, "name": rt.name, "error": short_error(err or "no answer", rt.name)}
-    rootless = bool((host.get("security") or {}).get("rootless"))
-    sock = text((host.get("remoteSocket") or {}).get("path"), 120)
+    security = host.get("security") if isinstance(host.get("security"), dict) else {}
+    remote_sock = host.get("remoteSocket") if isinstance(host.get("remoteSocket"), dict) else {}
+    rootless = bool(security.get("rootless"))
+    sock = text(remote_sock.get("path"), 120)
     switches = []
     if rootless:                         # the user's own units: no password needed
         enabled, active = unit_state(USER_UNITS["socket"], user=True)
@@ -1442,14 +1690,17 @@ def podman_engine(rt: Runtime) -> dict:
             switches.append({"key": "auto-update", "label": "Update containers by themselves", "on": on, "root": False,
                              "description": "Daily, for containers labelled io.containers.autoupdate" if on
                              else "Off: images only change when you pull them"})
-    containers = store.get("containerStore") or {}
-    search = (info.get("registries") or {}).get("search") or []
+    containers = store.get("containerStore") if isinstance(store.get("containerStore"), dict) else {}
+    image_store = store.get("imageStore") if isinstance(store.get("imageStore"), dict) else {}
+    registries = info.get("registries") if isinstance(info.get("registries"), dict) else {}
+    version = info.get("version") if isinstance(info.get("version"), dict) else {}
+    search = registries.get("search") or []
     return {
-        "ok": True, "rt": rt.key, "name": rt.name, "version": text((info.get("version") or {}).get("Version"), 40),
+        "ok": True, "rt": rt.key, "name": rt.name, "version": text(version.get("Version"), 40),
         "local": True, "state": "rootless" if rootless else "rootful",
         "summary": "%d containers · %d running · %d images" % (
-            int(containers.get("number") or 0), int(containers.get("running") or 0),
-            int((store.get("imageStore") or {}).get("number") or 0)),
+            safe_int(containers.get("number"), 0), safe_int(containers.get("running"), 0),
+            safe_int(image_store.get("number"), 0)),
         "switches": switches, "actions": [], "warnings": [], "contexts": [],
         "facts": facts_of([
             ("Storage", "%s · %s" % (store.get("graphDriverName") or "?", store.get("graphRoot") or "?")),
@@ -1497,7 +1748,7 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
         return {"ok": rc == 0, "error": "" if rc == 0 else short_error(err, rt.name)}
 
     if name == "logs":
-        if len(rest) < 2:
+        if len(rest) not in (2, 3):
             raise Refused("usage: logs <runtime> <id> [lines]")
         rt = pick_runtime(runtimes, rest[0])
         cid = check_ids(rest[1:2])[0]
@@ -1505,14 +1756,12 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
             n = max(1, min(500, int(rest[2]))) if len(rest) > 2 else 80
         except ValueError:
             raise Refused("bad line count")
-        try:
-            p = subprocess.run([rt.bin, "logs", "--tail", str(n), cid], stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
-        except (subprocess.TimeoutExpired, OSError):
+        rc, tail_bytes = read_logs_bounded([rt.bin, "logs", "--tail", str(n), cid], timeout=TIMEOUT)
+        if rc is None:
             return {"ok": False, "error": "no answer"}
-        if p.returncode != 0:
-            return {"ok": False, "error": short_error(p.stdout[-2000:].decode("utf-8", "replace"), rt.name)}
-        lines = p.stdout[-512 * 1024:].decode("utf-8", "replace").splitlines()[-n:]
+        if rc != 0:
+            return {"ok": False, "error": short_error(tail_bytes[-2000:].decode("utf-8", "replace"), rt.name)}
+        lines = tail_bytes[-512 * 1024:].decode("utf-8", "replace").splitlines()[-n:]
         return {"ok": True, "id": cid, "lines": [text(l.replace("\t", "    "), 400) for l in lines]}
 
     if name == "df":
@@ -1566,12 +1815,14 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
         base = compose_base(rt, project)
         has_files = "-f" in base
         if has_files:                # remember it, so it can come back after a down
-            shelf = load_shelf()
             key = rt.key + ":" + project["name"]
-            if key not in shelf:
-                shelf[key] = {"rt": rt.key, "name": project["name"], "workdir": project.get("workdir", ""),
-                              "files": project["files"], "seen": time.time()}
-                save_shelf(shelf)
+
+            def remember(shelf: dict):
+                if key not in shelf:
+                    shelf[key] = {"rt": rt.key, "name": project["name"], "workdir": project.get("workdir", ""),
+                                  "files": project["files"], "seen": time.time()}
+
+            update_shelf(remember)
         if rest[1] in ("up", "pull", "build") and not has_files:
             return {"ok": False, "error": "The compose file of " + rest[2] + " is gone"}
         if rest[1] == "up":
@@ -1583,8 +1834,7 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
         tail = {"pull": ["pull"], "build": ["up", "-d", "--build"], "logs": ["logs", "-f", "--tail", "100"]}[rest[1]]
         # The window stays until Enter, so a failed build can be read. The command
         # arrives as arguments: nothing of it is part of the script text.
-        hold = '"$@"; code=$?; printf "\\n[done, exit %s] Enter closes this window " "$code"; read -r _'
-        cmd = base + tail if rest[1] == "logs" else ["sh", "-c", hold, "wharf"] + base + tail
+        cmd = base + tail if rest[1] == "logs" else ["sh", "-c", HOLD, "wharf"] + base + tail
         ok = launch_terminal(rest[1] + " " + rest[2], cmd)
         return {"ok": ok, "error": "" if ok else "no terminal launcher found"}
 
@@ -1592,9 +1842,7 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
         if len(rest) != 2 or not NAME_RE.match(rest[1]):
             raise Refused("usage: forget <runtime> <project>")
         pick_runtime(runtimes, rest[0])
-        shelf = load_shelf()
-        shelf.pop(rest[0] + ":" + rest[1], None)
-        save_shelf(shelf)
+        update_shelf(lambda shelf: shelf.pop(rest[0] + ":" + rest[1], None))
         return {"ok": True, "error": ""}
 
     if name == "inventory":
@@ -1650,10 +1898,31 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
         rc, _, err = run([rt.bin, "context", "use", rest[1]], timeout=15)
         return {"ok": rc == 0, "error": "" if rc == 0 else short_error(err, rt.name)}
 
+    if name == "open-dir":
+        if len(rest) != 1:
+            raise Refused("usage: open-dir <path>")
+        raw_path = safe_abs_path(rest[0], 1024)
+        if not raw_path:
+            raise Refused("bad directory path")
+        real = os.path.realpath(raw_path)
+        if not os.path.isdir(real):
+            return {"ok": False, "error": "Folder does not exist"}
+        opener = shutil.which("xdg-open")
+        if not opener:
+            return {"ok": False, "error": "xdg-open is not installed"}
+        try:
+            subprocess.Popen([opener, real], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            return {"ok": False, "error": "could not open folder"}
+        return {"ok": True, "error": ""}
+
     if name == "tui":
-        tui = shutil.which("omarchy-launch-docker-tui") or shutil.which("lazydocker")
-        if not tui:
+        if rest:
+            raise Refused("usage: tui")
+        if not shutil.which("lazydocker"):
             return {"ok": False, "error": "lazydocker is not installed"}
+        tui = shutil.which("omarchy-launch-docker-tui") or shutil.which("lazydocker")
         ok = launch_terminal("lazydocker", [tui])
         return {"ok": ok, "error": "" if ok else "no terminal launcher found"}
 
@@ -1663,15 +1932,24 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
 # ---- main ------------------------------------------------------------------------
 
 def main(argv: list[str]) -> int:
-    args = [a for a in argv if a != "--"]
-    if "-h" in args or "--help" in args:
-        print(__doc__)
+    args = list(argv)
+    demo_mode = False
+    watching = False
+    while args and args[0] in ("--demo", "--watch", "--", "-h", "--help"):
+        flag = args.pop(0)
+        if flag in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        if flag == "--demo":
+            demo_mode = True
+        elif flag == "--watch":
+            watching = True
+        elif flag == "--":
+            break
+    if demo_mode and args and args[0] == "action":
+        emit(demo_action(args[1:]))
         return 0
-    watching = "--watch" in args
-    if "--demo" in args and "action" in args:
-        emit(demo_action(args[args.index("action") + 1:]))
-        return 0
-    if "--demo" in args:
+    if demo_mode:
         try:
             demo(watching)
         except (BrokenPipeError, KeyboardInterrupt):

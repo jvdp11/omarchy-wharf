@@ -49,7 +49,8 @@ Item {
   property var busyIds: ({})           // id -> true while an action on it runs
   property int busyCount: 0
   property string actionError: ""
-  property real newestEvent: 0         // notify only about events after this
+  property real newestEvent: 0         // fallback for events without seq (demo)
+  property int newestEventSeq: 0       // notify only about events after this monotonic seq
   property var notified: ({})          // id+kind -> epoch of the last notification
 
   readonly property int bad: counts.unhealthy + counts.restarting
@@ -123,15 +124,18 @@ Item {
   function act(name, rt, ids, done) {
     if (!validIds(ids)) return
     var map = Object.assign({}, busyIds)
-    ids.forEach(function(i) { map[i] = true })
+    ids.forEach(function(i) { map[i] = (map[i] || 0) + 1 })
     busyIds = map
     busyCount++
     actionError = ""
     ask(name, [rt].concat(ids), function(r) {
       var m = Object.assign({}, root.busyIds)
-      ids.forEach(function(i) { delete m[i] })
+      ids.forEach(function(i) {
+        if (m[i] > 1) m[i] = m[i] - 1
+        else delete m[i]
+      })
       root.busyIds = m
-      root.busyCount--
+      root.busyCount = Math.max(0, root.busyCount - 1)
       if (!r.ok) root.actionError = r.error || "failed"
       root.refresh()
       if (done) done(r)
@@ -155,7 +159,7 @@ Item {
         var m = Object.assign({}, root.busyProjects)
         delete m[key]
         root.busyProjects = m
-        root.busyCount--
+        root.busyCount = Math.max(0, root.busyCount - 1)
       }
       if (!r.ok) root.actionError = r.error || "failed"
       root.refresh()
@@ -199,11 +203,19 @@ Item {
 
   function openTarget(target) {
     var p = openComponent.createObject(root, { command: ["xdg-open", target] })
-    p.running = true
+    if (p) p.running = true
   }
 
-  function openPath(path) {
-    if (typeof path === "string" && path.charAt(0) === "/" && path.indexOf("\x00") < 0) openTarget(path)
+  function openPath(path, done) {
+    if (typeof path !== "string" || path.charAt(0) !== "/" || path.indexOf("\x00") >= 0) {
+      if (done) done({ ok: false, error: "bad directory path" })
+      return
+    }
+    actionError = ""
+    ask("open-dir", [path], function(r) {
+      if (!r.ok) root.actionError = r.error || "failed"
+      if (done) done(r)
+    })
   }
 
   function openPort(port) {
@@ -211,21 +223,22 @@ Item {
     if (n > 0 && n < 65536 && Math.floor(n) === n) openTarget("http://localhost:" + n)
   }
 
+  // Pass clipboard contents via stdin so secrets never appear in /proc/<pid>/cmdline.
   function copy(value) {
-    var p = openComponent.createObject(root, { command: ["wl-copy", "--", String(value).slice(0, 400)] })
-    p.running = true
+    var p = pipeComponent.createObject(root, { command: ["wl-copy"], payload: String(value).slice(0, 400) })
+    if (p) p.running = true
   }
 
   // A lot of text (log lines) for the clipboard, through stdin.
   function copyLong(value) {
     var p = pipeComponent.createObject(root, { command: ["wl-copy"], payload: String(value).slice(0, 400000) })
-    p.running = true
+    if (p) p.running = true
   }
 
   function setSetting(name, value) {
     if (name !== "barCount" && name !== "notify" && name !== "barLoad") return
     root[name] = !!value
-    settingsFile.setText(JSON.stringify({ barCount: barCount, barLoad: barLoad, notify: notify }, null, 2) + "\n")
+    if (root.home) settingsFile.setText(JSON.stringify({ barCount: barCount, barLoad: barLoad, notify: notify }, null, 2) + "\n")
     sendStats()
   }
 
@@ -254,12 +267,17 @@ Item {
 
   // Notify about crashes, failed health checks and out-of-memory kills that just happened.
   function checkNews() {
-    var newest = newestEvent
+    var newest = newestEvent, newestSeq = newestEventSeq
+    var now = Date.now() / 1000
+    var freshNotified = {}
+    for (var k in notified) if (now - notified[k] < 600) freshNotified[k] = notified[k]
+    notified = freshNotified
     if (seen && notify && !demo) {
       for (var i = events.length - 1; i >= 0; i--) {
         var e = events[i]
-        if (e.t <= newestEvent) continue
-        var key = e.id + e.kind, now = Date.now() / 1000
+        var hasSeq = typeof e.seq === "number" && e.seq > 0
+        if (hasSeq ? e.seq <= newestEventSeq : e.t <= newestEvent) continue
+        var key = e.id + ":" + e.kind
         if (notified[key] && now - notified[key] < 600) continue      // a restart loop says it once
         if (e.kind === "crashed") sendNotification(e.name + " crashed", "Exit code " + e.exit)
         else if (e.kind === "unhealthy") sendNotification(e.name + " is unhealthy", "Its health check fails")
@@ -269,16 +287,21 @@ Item {
         notified[key] = now
       }
     }
-    for (var j = 0; j < events.length; j++) newest = Math.max(newest, events[j].t)
+    for (var j = 0; j < events.length; j++) {
+      newest = Math.max(newest, events[j].t || 0)
+      if (typeof events[j].seq === "number") newestSeq = Math.max(newestSeq, events[j].seq)
+    }
     newestEvent = newest
+    newestEventSeq = newestSeq
   }
 
   function sendNotification(headline, body) {
     var p = openComponent.createObject(root, {
       command: ["omarchy-notification-send", "--app-name", "Wharf", "-g", "󰡨",
-                "--body-text", String(body).slice(0, 400), UiText.sharedText(headline).slice(0, 200)]
+                "--body-text", UiText.sharedText(body, false).slice(0, 400),
+                UiText.notificationHeadline(headline, 200)]
     })
-    p.running = true
+    if (p) p.running = true
   }
 
   // ---- Processes and files --------------------------------------------------------
@@ -288,7 +311,7 @@ Item {
     running: true
     stdinEnabled: true
     command: root.demo ? [root.helper, "--demo", "--watch"] : [root.helper, "--watch"]
-    onRunningChanged: if (running) root.sendStats()
+    onRunningChanged: if (running) { root.newestEventSeq = 0; root.sendStats() }
     stdout: SplitParser { onRead: function(line) { root.handleLine(line) } }
     onExited: restartTimer.restart()
   }
@@ -300,7 +323,9 @@ Item {
     Process {
       id: q
       property var done: null
+      property bool started: false
       function finish(r) {
+        gone.stop()
         var d = done
         done = null
         if (d) d(r)
@@ -309,6 +334,10 @@ Item {
       // A helper that never started or died without output still has to answer.
       // (A property: Process takes no child objects.)
       property Timer gone: Timer { interval: 500; onTriggered: q.finish({ ok: false, error: "no answer" }) }
+      onRunningChanged: {
+        if (running) started = true
+        else if (started && done) gone.start()
+      }
       onExited: gone.start()
       stdout: StdioCollector {
         onStreamFinished: {
@@ -320,20 +349,31 @@ Item {
       }
     }
   }
-  Component { id: openComponent; Process { onExited: destroy() } }
+  Component {
+    id: openComponent
+    Process {
+      property bool started: false
+      onRunningChanged: { if (running) started = true; else if (started) destroy() }
+      onExited: destroy()
+    }
+  }
   Component {
     id: pipeComponent
     Process {
       property string payload: ""
+      property bool started: false
       stdinEnabled: true
-      onRunningChanged: if (running) { write(payload); stdinEnabled = false }
+      onRunningChanged: {
+        if (running) { started = true; write(payload); stdinEnabled = false }
+        else if (started) destroy()
+      }
       onExited: destroy()
     }
   }
 
   FileView {
     id: settingsFile
-    path: root.settingsPath
+    path: root.home ? root.settingsPath : ""
     printErrors: false
     atomicWrites: true
     onLoaded: {

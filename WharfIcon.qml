@@ -51,10 +51,11 @@ Item {
           running: icon.busy && cell.on && Style.duration(100) > 0
           loops: Animation.Infinite
           alwaysRunToEnd: true
-          PauseAnimation { duration: cell.index * 90 }
-          NumberAnimation { to: 0.45; duration: 380; easing.type: Easing.InOutSine }
-          NumberAnimation { to: 1; duration: 380; easing.type: Easing.InOutSine }
-          PauseAnimation { duration: (5 - cell.index) * 90 }
+          onRunningChanged: if (!running) block.opacity = 1
+          PauseAnimation { duration: Style.duration(cell.index * 90) }
+          NumberAnimation { to: 0.45; duration: Style.duration(380); easing.type: Easing.InOutSine }
+          NumberAnimation { to: 1; duration: Style.duration(380); easing.type: Easing.InOutSine }
+          PauseAnimation { duration: Style.duration((5 - cell.index) * 90) }
         }
       }
     }

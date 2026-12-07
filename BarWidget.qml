@@ -47,14 +47,19 @@ Panel {
     text: ""
     hasVisualContent: true
     active: root.alarm
-    tooltipText: root.opened ? "" : UiText.sharedText(root.tooltip())
+    tooltipText: root.opened ? "" : UiText.sharedText(root.tooltip(), true)
     fixedWidth: vertical ? -1 : content.implicitWidth + Style.spaceReal(horizontalMargin) * 2
     horizontalMargin: 7
 
     onPressed: function(b) {
       if (!root.svc) return
-      if (b === Qt.RightButton) root.svc.query("tui", [], function(r) {})
-      else root.toggle()
+      if (b === Qt.RightButton) {
+        root.svc.query("tui", [], function(r) {
+          if (!r.ok) root.svc.sendNotification("Could not open lazydocker", r.error || "failed")
+        })
+      } else {
+        root.toggle()
+      }
     }
 
     Row {
@@ -74,7 +79,7 @@ Panel {
       }
 
       Text {
-        visible: root.svc && root.svc.barCount && root.counts.running > 0 && !button.vertical
+        visible: !!root.svc && root.svc.barCount && root.counts.running > 0 && !button.vertical
         anchors.verticalCenter: parent.verticalCenter
         text: String(root.counts.running)
         color: root.alarm ? root.accentColor : root.barForeground
@@ -84,7 +89,7 @@ Panel {
       }
 
       Spark {
-        visible: root.svc && root.svc.barLoad && root.svc.cpuHist.length > 1 && !button.vertical
+        visible: !!root.svc && root.svc.barLoad && root.svc.cpuHist.length > 1 && !button.vertical
         anchors.verticalCenter: parent.verticalCenter
         width: Style.space(30)
         height: Math.round(button.fontSize * 1.1)
@@ -157,7 +162,7 @@ Panel {
         y: panelFlick.y + (room - height) * (panelFlick.contentHeight > room ? panelFlick.contentY / (panelFlick.contentHeight - room) : 0)
         color: root.bar ? root.bar.foreground : Commons.Color.foreground
         opacity: panelFlick.moving || scrollFade.running ? 0.35 : 0
-        Behavior on opacity { NumberAnimation { duration: Style.duration(300) } }
+        Behavior on opacity { NumberAnimation { duration: Style.duration(240); easing.type: Easing.OutCubic } }
         Timer { id: scrollFade; interval: 900 }
         Connections { target: panelFlick; function onContentYChanged() { scrollFade.restart() } }
       }

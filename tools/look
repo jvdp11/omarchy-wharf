@@ -88,7 +88,7 @@ ShellRoot {
 QML
 # With the display off nothing on screen draws: render offscreen, as the
 # Omarchy look tools do for a widget without a popup.
-if hyprctl monitors -j | jq -e 'any(.[]; .dpmsStatus)' >/dev/null; then
+if hyprctl monitors -j 2>/dev/null | jq -e 'any(.[]; .dpmsStatus)' >/dev/null 2>&1; then
   command="export HOME=${HOME@Q} OMARCHY_PATH=${OMARCHY_PATH@Q} WHARF_DEMO=$demo QT_QPA_PLATFORMTHEME= QT_STYLE_OVERRIDE=; exec timeout 30 quickshell -p ${work@Q}/config --no-color >${work@Q}/log 2>&1"
   hyprctl dispatch "hl.dsp.exec_cmd($(jq -Rn --arg c "bash -c ${command@Q}" '$c'), { float = true, no_initial_focus = true })" >/dev/null
 else

@@ -410,5 +410,252 @@ class Engine(unittest.TestCase):
                 self.assertEqual(engine.main(["restart"]), 2)
             self.assertEqual(engine.main(["--help"]), 0)
 
+    def test_validate_fails_closed_when_dockerd_missing(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "daemon.json"
+            cfg.write_text("{}\n")
+            with mock.patch.object(engine.shutil, "which", return_value=None):
+                err = engine.validate(cfg)
+            self.assertIn("dockerd not found", err)
+
+    def test_install_refuses_symlinks_and_preserves_mode(self):
+        import contextlib, io, os, stat, tempfile
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(d)
+            target = root / "secret.json"
+            target.write_text('{"keep": true}\n')
+            config_link = root / "daemon-link.json"
+            config_link.symlink_to(target)
+            with self.assertRaises(engine.Stop):
+                engine.install('{"a": 1}', config_link, root / "bak", check=lambda p: "")
+            self.assertEqual(target.read_text(), '{"keep": true}\n')
+
+            config = root / "daemon.json"
+            backup_link = root / "daemon.json.wharf-bak"
+            backup_link.symlink_to(target)
+            config.write_text('{"old": true}\n')
+            with self.assertRaises(engine.Stop):
+                engine.install('{"a": 1}', config, backup_link, check=lambda p: "")
+            backup_link.unlink()
+
+            os.chmod(config, 0o600)
+            engine.install('{"new": 1}', config, backup_link, check=lambda p: "")
+            self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(backup_link.stat().st_mode), 0o600)
+
+    def test_pick_editor_ignores_custom_when_disallowed(self):
+        from unittest import mock
+        with mock.patch.object(engine.shutil, "which", side_effect=lambda name, path=None: "/usr/bin/" + name if name in ("evil", "nano") else None):
+            self.assertEqual(engine.pick_editor("evil", allow_custom=False), ["/usr/bin/nano"])
+            self.assertEqual(engine.pick_editor("evil --wait", allow_custom=True), ["/usr/bin/evil", "--wait"])
+
+
+class SecurityAndRegressions(unittest.TestCase):
+    def test_finite_numbers_and_bidi_stripping(self):
+        self.assertEqual(wharf.parse_size("9" * 400 + "TB"), 0.0)
+        self.assertEqual(wharf.finite_float(float("inf")), 0.0)
+        self.assertEqual(wharf.finite_float(float("nan")), 0.0)
+        self.assertEqual(wharf.finite_float(True), 0.0)
+        self.assertEqual(wharf.text("hi\u202eevil\x85\x9fok"), "hievilok")
+
+    def test_paths_reject_newlines_and_mounts_detect_files(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "evil.desktop"
+            f.write_text("[Desktop Entry]\n")
+            sub = Path(d) / "sub"
+            sub.mkdir()
+            raw = inspected(
+                Config={"Image": "nginx", "Labels": {
+                    "com.docker.compose.project": "shop",
+                    "com.docker.compose.project.working_dir": "/good\n/bad",
+                    "com.docker.compose.project.config_files": f"{d}/ok.yml,/bad\nfile.yml",
+                }},
+                Mounts=[
+                    {"Type": "bind", "Source": str(f), "Destination": "/f"},
+                    {"Type": "bind", "Source": str(sub), "Destination": "/sub"},
+                ],
+            )
+            c = wharf.normalise("docker", raw)
+            self.assertEqual(c["workdir"], "")
+            self.assertEqual(c["files"], [f"{d}/ok.yml"])
+            self.assertFalse(c["mounts"][0]["isDir"])
+            self.assertTrue(c["mounts"][1]["isDir"])
+
+    def test_open_dir_refuses_files_and_bad_paths(self):
+        import tempfile
+        from unittest import mock
+        rts = [wharf.Runtime("docker", "Docker", "/bin/false")]
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "payload.desktop"
+            f.write_text("[Desktop Entry]\n")
+            with self.assertRaises(wharf.Refused):
+                wharf.action(rts, ["open-dir", "relative/path"])
+            with self.assertRaises(wharf.Refused):
+                wharf.action(rts, ["open-dir", "/tmp/a\nb"])
+            r = wharf.action(rts, ["open-dir", str(f)])
+            self.assertFalse(r["ok"])
+            r2 = wharf.action(rts, ["open-dir", str(Path(d) / "missing")])
+            self.assertFalse(r2["ok"])
+            with mock.patch.object(wharf.shutil, "which", return_value="/usr/bin/xdg-open"), \
+                 mock.patch.object(wharf.subprocess, "Popen") as popen:
+                r3 = wharf.action(rts, ["open-dir", d])
+                self.assertTrue(r3["ok"])
+                popen.assert_called_once()
+
+    def test_shelf_survives_malformed_seen_and_newlines(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            old = (wharf.STATE_DIR, wharf.SHELF_FILE)
+            wharf.STATE_DIR, wharf.SHELF_FILE = Path(d), Path(d) / "projects.json"
+            try:
+                wharf.SHELF_FILE.write_text(json.dumps({
+                    "docker:ok": {"rt": "docker", "name": "ok", "workdir": "/ok\nbad",
+                                  "files": ["/ok.yml", "/bad\n.yml"], "seen": "not-a-float"}
+                }))
+                shelf = wharf.load_shelf()
+                self.assertEqual(shelf["docker:ok"]["workdir"], "")
+                self.assertEqual(shelf["docker:ok"]["files"], ["/ok.yml"])
+                self.assertEqual(shelf["docker:ok"]["seen"], 0.0)
+            finally:
+                wharf.STATE_DIR, wharf.SHELF_FILE = old
+
+    def test_same_second_events_have_monotonic_seq_and_unhealthy_prunes(self):
+        st = wharf.State([])
+        st.feed({"rt": "docker", "id": ID, "name": "a", "action": "unhealthy", "exit": 0, "t": 1000.0})
+        st.feed({"rt": "docker", "id": ID2, "name": "b", "action": "die", "exit": 1, "t": 1000.0})
+        self.assertEqual(len(st.events), 2)
+        self.assertGreater(st.events[0]["seq"], st.events[1]["seq"])
+        self.assertIn(ID, st.unhealthy)
+        st.feed({"rt": "docker", "id": ID, "name": "a", "action": "destroy", "exit": 0, "t": 1001.0})
+        self.assertNotIn(ID, st.unhealthy)
+
+    def test_snapshot_hides_jobs_when_stats_slow_and_clears_hist_when_off(self):
+        st = wharf.State([])
+        st.stats_on = True
+        st.stats_slow = True
+        st.jobs = [{"key": "docker:shop", "name": "shop"}]
+        self.assertEqual(st.snapshot()["jobs"], [])
+        st.cpu_hist[ID] = wharf.deque([10.0], maxlen=wharf.HISTORY)
+        st.stats_on = False
+        st.snapshot()
+        self.assertEqual(st.cpu_hist, {})
+
+    def test_podman_used_volumes_exact_match(self):
+        from unittest import mock
+        rt = wharf.Runtime("podman", "Podman", "/usr/bin/podman")
+        fake = json.dumps([{"Mounts": ["shop_data", "/home/me/data-backup"]}])
+        with mock.patch.object(wharf, "run", return_value=(0, fake, "")):
+            used, ok = wharf.podman_used_volumes(rt)
+            self.assertTrue(ok)
+            self.assertIn("shop_data", used)
+            self.assertNotIn("data", used)
+        with mock.patch.object(wharf, "run", return_value=(1, "", "err")):
+            used, ok = wharf.podman_used_volumes(rt)
+            self.assertFalse(ok)
+
+    def test_tui_requires_lazydocker_binary(self):
+        from unittest import mock
+        rts = [wharf.Runtime("docker", "Docker", "/bin/false")]
+        with mock.patch.object(wharf.shutil, "which", side_effect=lambda n: "/usr/share/omarchy/bin/omarchy-launch-docker-tui" if n == "omarchy-launch-docker-tui" else None):
+            r = wharf.action(rts, ["tui"])
+            self.assertFalse(r["ok"])
+            self.assertIn("not installed", r["error"])
+
+    def test_main_does_not_swallow_action_help_flag(self):
+        import contextlib, io
+        from unittest import mock
+        buf = io.StringIO()
+        with mock.patch.object(wharf, "find_runtimes", return_value=[wharf.Runtime("docker", "Docker", "/bin/false")]), \
+             contextlib.redirect_stdout(buf):
+            rc = wharf.main(["action", "engine-context", "docker", "--help"])
+        self.assertEqual(rc, 2)
+        self.assertFalse(json.loads(buf.getvalue())["ok"])
+
+    def test_logs_refuses_extra_args_and_bounded_reader_caps_memory(self):
+        import sys
+        rts = [wharf.Runtime("docker", "Docker", "/bin/false")]
+        with self.assertRaises(wharf.Refused):
+            wharf.action(rts, ["logs", "docker", ID, "10", "extra"])
+        rc, out = wharf.read_logs_bounded([sys.executable, "-c", "import sys; sys.stdout.write('x' * 300000)"],
+                                          timeout=5, keep=4096, max_read=16384)
+        self.assertEqual(rc, 0)
+        self.assertLessEqual(len(out), 4096)
+
+    def test_malformed_runtime_json_does_not_crash(self):
+        from unittest import mock
+        rt = wharf.Runtime("docker", "Docker", "/bin/false")
+        with mock.patch.object(wharf, "run", side_effect=[(0, ID + "\n", ""), (0, '{"not":"a-list"}', "")]):
+            self.assertIsNone(rt.list())
+        with mock.patch.object(wharf, "run", return_value=(0, '{"not":"a-list"}', "")):
+            self.assertFalse(wharf.details(rt, ID)["ok"])
+        pm = wharf.Runtime("podman", "Podman", "/bin/false")
+        with mock.patch.object(wharf, "run", return_value=(0, "[]", "")):
+            self.assertFalse(wharf.podman_engine(pm)["ok"])
+
+    def test_demo_ghost_exit_code(self):
+        rows = wharf.demo_rows(0, {})
+        ghost = next(r for r in rows if r["service"] == "ghost")
+        self.assertEqual(ghost["exitCode"], 137)
+
+    def test_uitext_js_neutralizes_markup_bidi_and_leading_dash(self):
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        js_path = Path(__file__).resolve().parent.parent / "UiText.js"
+        script = (
+            f"const fs = require('fs');\n"
+            f"const code = fs.readFileSync({json.dumps(str(js_path))}, 'utf8') + '\\nmodule.exports = {{ sharedText, notificationHeadline }};';\n"
+            f"const m = {{ exports: {{}} }};\n"
+            f"new Function('module', 'exports', code)(m, m.exports);\n"
+            f"const {{ sharedText, notificationHeadline }} = m.exports;\n"
+            f"console.log(JSON.stringify({{\n"
+            f"  markup: sharedText('<img src=\"https://x\">&amp;\\u202eok'),\n"
+            f"  multiline: sharedText('a\\nb<c>', true),\n"
+            f"  opt: notificationHeadline('--image=/etc/passwd crashed', 200),\n"
+            f"  empty: notificationHeadline('   ', 200),\n"
+            f"}}));\n"
+        )
+        p = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+        res = json.loads(p.stdout)
+        self.assertNotIn("<", res["markup"])
+        self.assertNotIn(">", res["markup"])
+        self.assertNotIn("&", res["markup"])
+        self.assertNotIn("\u202e", res["markup"])
+        self.assertIn("\n", res["multiline"])
+        self.assertNotIn("<", res["multiline"])
+        self.assertFalse(res["opt"].startswith("-"))
+        self.assertIn("Wharf", res["opt"])
+        self.assertEqual(res["empty"], "Wharf")
+
+    def test_qml_ui_safety_and_motion_rules(self):
+        import re
+        root = Path(__file__).resolve().parent.parent
+        svc = (root / "Service.qml").read_text(encoding="utf-8")
+        # Never pass secrets/clipboard values on wl-copy argv.
+        self.assertNotIn('"wl-copy", "--"', svc)
+        self.assertIn("UiText.notificationHeadline(", svc)
+        # No bare numeric durations in animations; no bounce easing.
+        for name in ("BarWidget.qml", "WharfIcon.qml", "Yard.qml", "WharfView.qml"):
+            src = (root / name).read_text(encoding="utf-8")
+            self.assertIsNone(re.search(r"\bduration\s*:\s*\d+", src), f"bare duration in {name}")
+            self.assertNotIn("Easing.OutBack", src, f"bounce easing in {name}")
+        # Every Text { element in plugin QML explicitly sets Text.PlainText.
+        for name in ("BarWidget.qml", "WharfIcon.qml", "Yard.qml", "WharfView.qml"):
+            src = (root / name).read_text(encoding="utf-8")
+            for m in re.finditer(r"(?:^|\s)Text\s*\{", src):
+                depth, end = 1, m.end()
+                while end < len(src) and depth > 0:
+                    if src[end] == "{":
+                        depth += 1
+                    elif src[end] == "}":
+                        depth -= 1
+                    end += 1
+                self.assertIn("textFormat: Text.PlainText", src[m.start():end], f"Text without PlainText in {name}")
+
+
 if __name__ == "__main__":
     unittest.main()
