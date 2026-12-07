@@ -84,10 +84,17 @@ Each engine tab also lists what the engine is set to: storage, logging, cgroups,
 Compose and Buildx, DNS, and the registries you are signed in to. Click a value
 to copy it.
 
-Docker's switches change the system, so they open a terminal where `sudo` asks
-for your password and you can read what happens:
+Docker's switches change the system, so they open a terminal where you can
+read what happens. No part of Wharf runs as root: it works out the change as
+you, and hands only the last step to the system's own tools, where `sudo` asks
+for your password:
 
-- `daemon.json` is only replaced after `dockerd --validate` accepts the new one.
+```
+sudo /usr/bin/systemctl enable|disable|reload|restart docker.service
+sudo /usr/bin/install -T -m 0644 -o root -g root -b -S .wharf-bak <new> /etc/docker/daemon.json
+```
+
+- A new `daemon.json` must pass `dockerd --validate` before it is handed over.
 - The old one is kept next to it as `daemon.json.wharf-bak`.
 - Nothing restarts without asking first, and you are told how many running
   containers would stop.
@@ -128,13 +135,20 @@ turn on the load graph in the bar.
 
 ## What it changes
 
-Only what you click. Compose files are taken from the containers' own labels,
-never from the panel.
+Only what you click.
+
+**Compose files need a yes.** A container's labels say where its compose file
+is, but a label is only a claim. The first time you Up, Pull or Rebuild a
+project, Wharf shows the exact files and folder and asks whether to use them.
+Your yes is stored for those paths only, and checked again every time a command
+runs: when the files a project points at change, it asks again. Stop, Restart,
+Down and Logs go by project name and read no file.
 
 | Where | What |
 |---|---|
 | `~/.config/omarchy/omarchy-wharf.json` | Settings |
 | `~/.local/state/omarchy-wharf/projects.json` | Where the compose projects it has seen live, for the shelf |
+| `~/.local/state/omarchy-wharf/trusted.json` | The compose files you said yes to, per project |
 | `/etc/docker/daemon.json`, the `docker` and `podman` systemd units | Only from the switches in Settings |
 
 ## Privileges and network
@@ -146,12 +160,11 @@ never from the panel.
 - **Root:** not needed to install or use it. Nothing is installed as root: no
   helper, no service, no sudoers or polkit rule.
 - **`sudo`, only when you flip a Docker engine switch in Settings:** a terminal
-  opens and runs `sudo python3 -I bin/wharf-engine <switch> on|off` (or
-  `restart`, or `edit`). That script is about 250 lines and does only this:
-  enable or disable `docker.service` with `systemctl`, change `live-restore`
-  or the log limit in `/etc/docker/daemon.json`, reload or restart Docker
-  after asking, and let you edit `daemon.json` with the editor running as you,
-  not as root. Every new `daemon.json` must pass `dockerd --validate` first.
+  opens and runs `bin/wharf-engine` as you. It prints and runs, through
+  `sudo`, only system tools by their full path: `/usr/bin/systemctl` to enable,
+  disable, reload or restart `docker.service`, and `/usr/bin/install` to put a
+  validated `daemon.json` in place. Nothing from the plugin folder is ever run
+  as root, and the helper refuses to start under `sudo`.
 - **`systemctl --user`, without a password:** Podman's socket and auto-update
   timer, from their switches in Settings.
 - **What it reads:** `docker`/`podman`/`nerdctl` output (containers, stats,

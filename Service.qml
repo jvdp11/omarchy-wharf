@@ -37,6 +37,7 @@ Item {
   property var events: []              // newest first: {rt, id, name, kind, exit, t}
   property var shelf: []               // compose projects seen before, without containers now: {key, rt, name, workdir, files}
   property var jobs: []                // work in progress, here or in a terminal: {key, rt, name, project, phase, done, total, since}
+  property var composeAsk: null        // waiting for a yes: {rt, name, verb, files, workdir}
   property var busyProjects: ({})      // group key -> the compose verb that runs
   property real cpu: 0                 // percent of one core, all containers
   property real mem: 0
@@ -161,9 +162,26 @@ Item {
         root.busyProjects = m
         root.busyCount = Math.max(0, root.busyCount - 1)
       }
+      // Compose files it has not used before: nothing ran, the panel asks first.
+      if (r.confirm && Array.isArray(r.confirm.files)) {
+        root.composeAsk = { rt: rt, name: name, verb: verb, files: r.confirm.files.map(String),
+                            workdir: String(r.confirm.workdir || ""), done: done || null }
+        return
+      }
       if (!r.ok) root.actionError = r.error || "failed"
       root.refresh()
       if (done) done(r)
+    })
+  }
+
+  // The answer to "use these compose files?". Yes hands back exactly the paths that were shown.
+  function answerCompose(yes) {
+    var a = composeAsk
+    composeAsk = null
+    if (!a || !yes) return
+    ask("compose-trust", [a.rt, a.name, a.workdir || "-"].concat(a.files), function(r) {
+      if (!r.ok) { root.actionError = r.error || "failed"; return }
+      root.compose(a.verb, a.rt, a.name, a.done)
     })
   }
 

@@ -120,6 +120,7 @@ Item {
 
   // false when there is nowhere to go back to: the host closes the panel.
   function back() {
+    if (svc && svc.composeAsk) { svc.answerCompose(false); return true }
     if (menu) { closeMenu(); return true }
     if (filterText !== "" && page === "main") { filterText = ""; return true }
     if (trail.length === 0) return false
@@ -3181,6 +3182,84 @@ Item {
           if (it) w = Math.max(w, it.wanted)
         }
         widest = w
+      }
+    }
+  }
+
+  // ---- "use these compose files?" ---------------------------------------------------
+  // A container's labels name its compose file, but a label proves nothing. Before the
+  // first up, pull or rebuild of a project, the exact files are shown and you say yes.
+  MouseArea {
+    anchors.fill: parent
+    z: 60
+    visible: askBox.visible
+    acceptedButtons: Qt.AllButtons
+    hoverEnabled: true
+    onWheel: function(wheel) { wheel.accepted = true }
+    Rectangle { anchors.fill: parent; color: Qt.alpha(Commons.Color.popups.background, 0.6) }
+  }
+  BorderSurface {
+    id: askBox
+    readonly property var a: root.svc ? root.svc.composeAsk : null
+    readonly property real shown: root.viewShown > 0 ? root.viewShown : root.height
+    readonly property real shownTop: root.viewShown > 0 ? root.viewTop : 0
+    z: 61
+    visible: !!a
+    width: Math.min(root.width - Style.space(24), Style.space(400))
+    height: askColumn.implicitHeight + padding * 2
+    x: (root.width - width) / 2
+    y: shownTop + Math.max(Style.space(8), (shown - height) / 2)
+    radius: Style.cornerRadius
+    color: Commons.Color.popups.background
+    borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Style.normalBorderWidth)
+    padding: Style.spacing.md
+
+    MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
+    Column {
+      id: askColumn
+      x: askBox.contentLeftInset
+      y: askBox.contentTopInset
+      width: askBox.width - askBox.contentLeftInset - askBox.contentRightInset
+      spacing: Style.space(8)
+      BodyText {
+        width: parent.width
+        font.bold: true
+        wrapMode: Text.WordWrap
+        elide: Text.ElideNone
+        text: askBox.a ? "Use these compose files for " + askBox.a.name + "?" : ""
+      }
+      Note {
+        width: parent.width
+        text: askBox.a ? ({ up: "Up", pull: "Pull", build: "Rebuild" }[askBox.a.verb] || "This")
+          + " runs what these files say. Wharf found them through the containers' labels and has not used them before." : ""
+      }
+      Column {
+        width: parent.width
+        spacing: Style.space(3)
+        Repeater {
+          model: askBox.a ? askBox.a.files : []
+          Caption {
+            required property string modelData
+            width: parent.width
+            color: root.fg
+            text: modelData
+            wrapMode: Text.WrapAnywhere
+            elide: Text.ElideNone
+          }
+        }
+        Caption {
+          visible: !!askBox.a && askBox.a.workdir !== ""
+          width: parent.width
+          text: askBox.a ? "in " + askBox.a.workdir : ""
+          wrapMode: Text.WrapAnywhere
+          elide: Text.ElideNone
+        }
+      }
+      Row {
+        anchors.right: parent.right
+        spacing: Style.space(6)
+        Btn { text: "Cancel"; onClicked: root.svc.answerCompose(false) }
+        Btn { text: "Use these files"; active: true; onClicked: root.svc.answerCompose(true) }
       }
     }
   }

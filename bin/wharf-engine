@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The few Docker engine settings Wharf can change (jvdp.wharf). Runs as root,
-in a terminal, started by the Settings page through sudo:
+"""The few Docker engine settings Wharf can change (jvdp.wharf). Runs as you,
+in a terminal, started by the Settings page:
 
     wharf-engine boot on|off           start Docker with the computer, or on first use
     wharf-engine live-restore on|off   containers keep running while the engine restarts
@@ -8,24 +8,29 @@ in a terminal, started by the Settings page through sudo:
     wharf-engine restart               restart the engine
     wharf-engine edit [editor]         edit daemon.json, checked before it is put in place
 
-daemon.json is only replaced after `dockerd --validate` accepts the new one, and
-the old one is kept next to it as daemon.json.wharf-bak. Nothing restarts
-without asking first.
+Nothing of this script runs as root. It works out what has to change as you, and
+hands only the last step to the system's own tools through sudo, each printed
+before it runs:
+
+    sudo /usr/bin/systemctl enable|disable|reload|restart docker.service
+    sudo /usr/bin/install -T -m 0644 -o root -g root -b -S .wharf-bak <new> /etc/docker/daemon.json
+
+A new daemon.json is checked with `dockerd --validate` first, the old one stays
+next to it as daemon.json.wharf-bak, and nothing restarts without asking.
 """
 
 import json
 import os
-import pwd
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 CONFIG = Path("/etc/docker/daemon.json")
-BACKUP = CONFIG.with_name("daemon.json.wharf-bak")
+BACKUP_SUFFIX = ".wharf-bak"
+BACKUP = CONFIG.with_name(CONFIG.name + BACKUP_SUFFIX)
 LOG_SIZE, LOG_FILES = "10m", "5"
 EDITORS = ("nvim", "vim", "nano", "vi")
 SAFE_PATH = "/usr/bin:/usr/sbin:/bin:/sbin"
@@ -59,10 +64,17 @@ def ask(question: str, default: bool = False) -> bool:
 def call(cmd: list[str]) -> int:
     say("  $ " + " ".join(cmd))
     try:
-        return subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
+        return subprocess.run(cmd).returncode
     except OSError as e:
         say("  " + str(e))
         return 127
+
+
+def as_root(cmd: list[str]) -> int:
+    """One system tool, by its full path, through sudo. Never anything from the plugin folder."""
+    if not cmd or not cmd[0].startswith(("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/")):
+        raise Stop("refusing to run " + (cmd[0] if cmd else "nothing") + " as root")
+    return call([system_bin("sudo")] + cmd)
 
 
 def load(path: Path = CONFIG) -> dict:
@@ -114,8 +126,9 @@ def validate(path: Path) -> str:
     return "" if p.returncode == 0 else (p.stderr or p.stdout).decode("utf-8", "replace").strip()[-600:]
 
 
-def install(content: str, config: Path = CONFIG, backup: Path = BACKUP, check=validate):
-    """Put new settings in place: checked first, the old ones kept as a backup."""
+def install(content: str, config: Path = CONFIG, backup: Path = BACKUP, check=validate, root=as_root):
+    """Put new settings in place: checked here first, then copied by the system's `install`,
+    which keeps the old file as the backup."""
     try:
         if not isinstance(json.loads(content), dict):
             raise ValueError("not a JSON object")
@@ -125,40 +138,24 @@ def install(content: str, config: Path = CONFIG, backup: Path = BACKUP, check=va
         raise Stop(f"{config} is a symlink; refusing to overwrite.")
     if backup.is_symlink():
         raise Stop(f"{backup} is a symlink; refusing to write backup.")
-    config.parent.mkdir(parents=True, exist_ok=True)
-    mode = stat.S_IMODE(config.stat().st_mode) if config.exists() else 0o644
-    fresh: Path | None = None
-    bak_tmp: Path | None = None
+    if backup != config.with_name(config.name + BACKUP_SUFFIX):
+        raise Stop("the backup must sit next to the settings")
+    work = Path(tempfile.mkdtemp(prefix="wharf-daemon-", dir=os.environ.get("XDG_RUNTIME_DIR") or None))
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=config.parent,
-                                         prefix="." + config.name + ".wharf-", delete=False) as f:
-            fresh = Path(f.name)
-            f.write(content if content.endswith("\n") else content + "\n")
-        os.chmod(fresh, mode)
+        fresh = work / "daemon.json"
+        fresh.write_text(content if content.endswith("\n") else content + "\n", encoding="utf-8")
         problem = check(fresh)
         if problem:
             raise Stop("Docker does not accept these settings:\n  " + problem.replace("\n", "\n  "))
-        if config.exists():
-            with tempfile.NamedTemporaryFile(mode="wb", dir=backup.parent,
-                                             prefix="." + backup.name + ".wharf-", delete=False) as bf:
-                bak_tmp = Path(bf.name)
-                bf.write(config.read_bytes())
-            os.chmod(bak_tmp, mode)
-            os.replace(bak_tmp, backup)
-            bak_tmp = None
-            say(f"  kept the old settings as {backup}")
-        os.replace(fresh, config)
-        fresh = None
+        rc = root([system_bin("install"), "-T", "-m", "0644", "-o", "root", "-g", "root",
+                   "-b", "-S", BACKUP_SUFFIX, str(fresh), str(config)])
+        if rc != 0:
+            raise Stop(f"Could not write {config}.")
     except OSError as e:
-        raise Stop(f"Could not write {config}: {e}")
+        raise Stop(f"Could not prepare {config}: {e}")
     finally:
-        for tmp in (fresh, bak_tmp):
-            if tmp is not None:
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-    say(f"  wrote {config}")
+        shutil.rmtree(work, ignore_errors=True)
+    say(f"  wrote {config}; the old settings are in {backup.name}")
 
 
 def running() -> int:
@@ -187,7 +184,7 @@ def restart_status(question: str = "Restart Docker now?") -> int:
     if not ask(question):
         say("Not restarted.")
         return -1
-    return call([system_bin("systemctl"), "restart", "docker.service"])
+    return as_root([system_bin("systemctl"), "restart", "docker.service"])
 
 
 def restart(question: str = "Restart Docker now?") -> bool:
@@ -199,9 +196,9 @@ def set_switch(key: str, on: bool) -> int:
     if key == "boot":
         if on:
             say("Docker will start with the computer.")
-            return call([systemctl, "enable", "docker.service"])
+            return as_root([systemctl, "enable", "docker.service"])
         say("Docker will start the first time something asks for it.")
-        return call([systemctl, "disable", "docker.service"]) or call([systemctl, "enable", "docker.socket"])
+        return as_root([systemctl, "disable", "docker.service"]) or as_root([systemctl, "enable", "docker.socket"])
     old = load()
     new = changed(old, key, on)
     if new == old:
@@ -216,7 +213,7 @@ def set_switch(key: str, on: bool) -> int:
         if not active:
             say("Docker is not running; this applies the next time it starts.")
             return 0
-        return call([systemctl, "reload", "docker.service"])      # live-restore is taken on reload
+        return as_root([systemctl, "reload", "docker.service"])      # live-restore is taken on reload
     say(f"Log limit on: each container keeps at most {LOG_FILES} files of {LOG_SIZE}." if on
         else "Log limit off: a container's log grows without limit.")
     install(json.dumps(new, indent=4))
@@ -225,70 +222,41 @@ def set_switch(key: str, on: bool) -> int:
     return 0 if rc <= 0 else rc
 
 
-def pick_editor(wanted: str, allow_custom: bool = True) -> list[str]:
-    candidates = ([wanted] if allow_custom and wanted else []) + list(EDITORS)
-    for candidate in candidates:
+def pick_editor(wanted: str) -> list[str]:
+    for candidate in ([wanted] if wanted else []) + list(EDITORS):
         try:
             argv = shlex.split(candidate)
         except ValueError:
             continue
-        if not argv:
-            continue
-        search_path = os.environ.get("PATH", SAFE_PATH) if allow_custom else SAFE_PATH
-        binary = shutil.which(argv[0], path=search_path)
-        if binary:
-            return [binary] + argv[1:]
+        if argv and shutil.which(argv[0]):
+            return [shutil.which(argv[0])] + argv[1:]
     raise Stop("No editor found. Set EDITOR, or install nano.")
 
 
 def edit(wanted: str) -> int:
-    # The editor runs as you, not as root, on a copy; root only checks and installs the result.
-    raw_uid = os.environ.get("SUDO_UID")
+    # You edit a private copy; the result is checked and only then put in place.
+    editor = pick_editor(wanted)
+    if CONFIG.is_symlink():
+        raise Stop(f"{CONFIG} is a symlink; refusing to edit.")
     try:
-        uid = int(raw_uid) if raw_uid else os.getuid()
-        user = pwd.getpwuid(uid)
-    except (ValueError, KeyError) as e:
-        raise Stop(f"Cannot resolve invoking user: {e}")
-    editor = pick_editor(wanted, allow_custom=(uid != 0))
-    work = Path(tempfile.mkdtemp(prefix="wharf-daemon-"))
+        before = CONFIG.read_text(encoding="utf-8") if CONFIG.exists() else "{\n}\n"
+    except (OSError, UnicodeDecodeError) as e:
+        raise Stop(f"Could not read {CONFIG}: {e}")
+    work = Path(tempfile.mkdtemp(prefix="wharf-edit-", dir=os.environ.get("XDG_RUNTIME_DIR") or None))
     copy = work / "daemon.json"
-    dir_fd = -1
     try:
-        if CONFIG.is_symlink():
-            raise Stop(f"{CONFIG} is a symlink; refusing to edit.")
-        try:
-            before = CONFIG.read_text(encoding="utf-8") if CONFIG.exists() else "{\n}\n"
-        except (OSError, UnicodeDecodeError) as e:
-            raise Stop(f"Could not read {CONFIG}: {e}")
-        # Hold the temp directory fd before chowning to the user so a rename+symlink
-        # swap in /tmp cannot redirect root's readback outside this directory.
-        dir_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         copy.write_text(before, encoding="utf-8")
-        os.chmod(copy, 0o600)
-        os.chown(work, uid, user.pw_gid)
-        os.chown(copy, uid, user.pw_gid)
-        env = {"HOME": user.pw_dir, "USER": user.pw_name, "LOGNAME": user.pw_name,
-               "PATH": os.environ.get("PATH", SAFE_PATH), "TERM": os.environ.get("TERM", "xterm")}
         while True:
             try:
-                subprocess.run(editor + [str(copy)], user=uid, group=user.pw_gid,
-                               extra_groups=os.getgrouplist(user.pw_name, user.pw_gid), env=env, cwd=str(work))
+                subprocess.run(editor + [str(copy)], cwd=str(work))
             except OSError as e:
                 raise Stop(f"Could not start editor: {e}")
             try:
-                fd = os.open("daemon.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                if copy.is_symlink() or not copy.is_file():
+                    raise Stop("Edited path is not a regular file.")
+                raw = copy.read_bytes()[:MAX_EDIT_BYTES + 1]
             except OSError as e:
                 raise Stop(f"Could not read edited file: {e}")
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise Stop("Edited path is not a regular file.")
-                with os.fdopen(fd, "rb") as f:
-                    fd = -1
-                    raw = f.read(MAX_EDIT_BYTES + 1)
-            finally:
-                if fd >= 0:
-                    os.close(fd)
             if len(raw) > MAX_EDIT_BYTES:
                 raise Stop("Edited daemon.json exceeds 1 MB.")
             try:
@@ -307,8 +275,6 @@ def edit(wanted: str) -> int:
                     say("Nothing changed.")
                     return 1
     finally:
-        if dir_fd >= 0:
-            os.close(dir_fd)
         shutil.rmtree(work, ignore_errors=True)
     rc = restart_status("Restart Docker now to apply?")
     return 0 if rc <= 0 else rc
@@ -318,8 +284,8 @@ def main(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 0
-    if os.geteuid() != 0:
-        say("wharf-engine changes system settings: run it with sudo.")
+    if os.geteuid() == 0:
+        say("Run wharf-engine as yourself, not with sudo: it asks for the one step that needs it.")
         return 2
     try:
         if argv[0] in ("boot", "live-restore", "log-limit") and len(argv) == 2 and argv[1] in ("on", "off"):

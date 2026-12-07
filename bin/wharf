@@ -17,10 +17,11 @@ nerdctl: they share one command shape) and prints JSON:
     wharf action details <runtime> <id>             environment, networks, command, health check
     wharf action top <runtime> <id>                 processes inside a container
     wharf action compose <runtime> up|down|pull|build|logs <project>
+    wharf action compose-trust <runtime> <project> <folder|-> <file>...   say yes to these compose files
     wharf action forget <runtime> <project>         drop a remembered project
     wharf action engine                             what each engine is set to, for Settings
     wharf action engine-set <runtime> <switch> on|off   Docker's ask for your password in a terminal
-    wharf action engine-do docker restart|edit      in a terminal, as root
+    wharf action engine-do docker restart|edit      in a terminal; sudo asks for the last step
     wharf action engine-context docker <context>    talk to another Docker
     wharf action inventory <runtime>                images and volumes with their sizes
     wharf action rmi <runtime> <image id>           an unused image
@@ -524,15 +525,74 @@ def projects_of(rows: list[dict]) -> dict:
     return found
 
 
-def compose_base(rt: "Runtime", project: dict) -> list[str]:
-    cmd = [rt.bin, "compose", "-p", project["name"]]
-    files = [f for f in project.get("files", []) if os.path.isfile(f)]
+def compose_base(rt: "Runtime", name: str, files: list[str] | None = None, workdir: str = "") -> list[str]:
+    """`compose -p <name>`, with compose files only when they are handed in (and confirmed)."""
+    cmd = [rt.bin, "compose", "-p", name]
     if files:
-        if project.get("workdir") and os.path.isdir(project["workdir"]):
-            cmd += ["--project-directory", project["workdir"]]
+        if workdir:
+            cmd += ["--project-directory", workdir]
         for f in files:
             cmd += ["-f", f]
     return cmd
+
+
+# ---- compose files you said yes to --------------------------------------------------
+# A container's labels say where its compose file is, but a label is only a claim:
+# anything can start a container with any label. So `up`, `pull` and `build`, which
+# act on what a file says, only use files you confirmed for that project, and check
+# again at the moment they run.
+
+TRUST_MAX = 200
+
+
+def compose_files(project: dict) -> tuple[list[str], str]:
+    """The project's compose files and folder as they are on disk now: real paths, existing only."""
+    files = []
+    for f in project.get("files") or []:
+        if not safe_abs_path(f, 400):
+            continue
+        real = os.path.realpath(f)
+        if safe_abs_path(real, 400) and os.path.isfile(real) and real not in files:
+            files.append(real)
+    wd = project.get("workdir") or ""
+    wd = os.path.realpath(wd) if safe_abs_path(wd, 400) and os.path.isdir(wd) else ""
+    return files[:8], wd if safe_abs_path(wd, 400) else ""
+
+
+def load_trust() -> dict:
+    try:
+        data = json.loads((STATE_DIR / "trusted.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    if isinstance(data, dict):
+        for key, v in list(data.items())[:TRUST_MAX]:
+            if (isinstance(key, str) and isinstance(v, dict) and isinstance(v.get("files"), list)
+                    and all(safe_abs_path(f, 400) for f in v["files"]) and isinstance(v.get("workdir"), str)):
+                out[key] = {"files": list(v["files"])[:8], "workdir": v["workdir"]}
+    return out
+
+
+def update_trust(mutator):
+    """Serialized load-modify-save of trusted.json."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / ".trusted.lock", "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            trust = load_trust()
+            mutator(trust)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_DIR,
+                                             prefix=".trusted-", suffix=".tmp", delete=False) as f:
+                tmp = f.name
+                f.write(json.dumps(trust, indent=1) + "\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, STATE_DIR / "trusted.json")
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def is_trusted(key: str, files: list[str], workdir: str) -> bool:
+    return bool(files) and load_trust().get(key) == {"files": files, "workdir": workdir}
 
 
 # ---- events ----------------------------------------------------------------------
@@ -1521,6 +1581,7 @@ def launch_terminal(title: str, cmd: list[str]) -> bool:
 
 DAEMON_JSON = Path("/etc/docker/daemon.json")
 ENGINE_HELPER = Path(__file__).resolve().parent / "wharf-engine"
+SYSTEM_PYTHON = "/usr/bin/python3"
 ROOT_SWITCHES = ("boot", "live-restore", "log-limit")           # Docker's: they need root
 USER_UNITS = {"socket": "podman.socket", "auto-update": "podman-auto-update.timer"}
 UNIT_STATES = {"enabled", "enabled-runtime", "disabled", "static", "indirect", "linked", "alias", "generated"}
@@ -1728,9 +1789,10 @@ def engine_terminal(title: str, cmd: list[str]) -> dict:
     return {"ok": ok, "terminal": ok, "error": "" if ok else "no terminal launcher found"}
 
 
-def root_helper(*args: str) -> list[str]:
-    """The helper as root, in a terminal where sudo can ask and you can read what it does."""
-    return ["sudo", shutil.which("python3") or "/usr/bin/python3", "-I", str(ENGINE_HELPER)] + list(args)
+def engine_helper(*args: str) -> list[str]:
+    """The helper as you, in a terminal: it prints each system command it hands to sudo.
+    No part of the plugin runs as root."""
+    return [SYSTEM_PYTHON, "-I", str(ENGINE_HELPER)] + list(args)
 
 
 def action(runtimes: list[Runtime], args: list[str]) -> dict:
@@ -1812,10 +1874,9 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
             raise Refused("usage: compose <runtime> up|down|pull|build|logs <project>")
         rt = pick_runtime(runtimes, rest[0])
         project = find_project(rt, rest[2])
-        base = compose_base(rt, project)
-        has_files = "-f" in base
-        if has_files:                # remember it, so it can come back after a down
-            key = rt.key + ":" + project["name"]
+        key = rt.key + ":" + project["name"]
+        files, workdir = compose_files(project)
+        if files:                    # remember it, so it can come back after a down
 
             def remember(shelf: dict):
                 if key not in shelf:
@@ -1823,8 +1884,17 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
                                   "files": project["files"], "seen": time.time()}
 
             update_shelf(remember)
-        if rest[1] in ("up", "pull", "build") and not has_files:
-            return {"ok": False, "error": "The compose file of " + rest[2] + " is gone"}
+        if rest[1] in ("down", "logs"):
+            # By name only: these act on the project's own containers and read no file.
+            base = compose_base(rt, project["name"])
+        else:
+            if not files:
+                return {"ok": False, "error": "The compose file of " + rest[2] + " is gone"}
+            if not is_trusted(key, files, workdir):
+                # Not run: the panel shows these exact paths and asks.
+                return {"ok": False, "error": "", "confirm": {"rt": rt.key, "name": project["name"], "verb": rest[1],
+                                                              "files": files, "workdir": workdir}}
+            base = compose_base(rt, project["name"], files, workdir)
         if rest[1] == "up":
             rc, _, err = run(base + ["up", "-d"], timeout=900)
             return {"ok": rc == 0, "error": "" if rc == 0 else short_error(err, rt.name)}
@@ -1838,11 +1908,24 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
         ok = launch_terminal(rest[1] + " " + rest[2], cmd)
         return {"ok": ok, "error": "" if ok else "no terminal launcher found"}
 
+    if name == "compose-trust":
+        # The panel hands back exactly what it showed; it only counts if that is still what is there.
+        if len(rest) < 4 or not NAME_RE.match(rest[1]) or not (rest[2] == "-" or safe_abs_path(rest[2], 400)) \
+                or len(rest) > 11 or not all(safe_abs_path(f, 400) for f in rest[3:]):
+            raise Refused("usage: compose-trust <runtime> <project> <folder|-> <file>...")
+        rt = pick_runtime(runtimes, rest[0])
+        files, workdir = compose_files(find_project(rt, rest[1]))
+        if not files or files != rest[3:] or workdir != ("" if rest[2] == "-" else rest[2]):
+            return {"ok": False, "error": "The compose files of " + rest[1] + " changed. Try again."}
+        update_trust(lambda trust: trust.__setitem__(rt.key + ":" + rest[1], {"files": files, "workdir": workdir}))
+        return {"ok": True, "error": ""}
+
     if name == "forget":
         if len(rest) != 2 or not NAME_RE.match(rest[1]):
             raise Refused("usage: forget <runtime> <project>")
         pick_runtime(runtimes, rest[0])
         update_shelf(lambda shelf: shelf.pop(rest[0] + ":" + rest[1], None))
+        update_trust(lambda trust: trust.pop(rest[0] + ":" + rest[1], None))
         return {"ok": True, "error": ""}
 
     if name == "inventory":
@@ -1874,7 +1957,7 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
             raise Refused("usage: engine-set <runtime> <switch> on|off")
         rt = pick_runtime(runtimes, rest[0])
         if rt.key == "docker" and rest[1] in ROOT_SWITCHES:
-            return engine_terminal("docker " + rest[1], root_helper(rest[1], rest[2]))
+            return engine_terminal("docker " + rest[1], engine_helper(rest[1], rest[2]))
         if rt.key == "podman" and rest[1] in USER_UNITS:
             verb = ["enable", "--now"] if rest[2] == "on" else ["disable", "--now"]
             rc, _, err = run(["systemctl", "--user"] + verb + [USER_UNITS[rest[1]]], timeout=30)
@@ -1886,8 +1969,8 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
             raise Refused("usage: engine-do docker restart|edit")
         pick_runtime(runtimes, rest[0])
         if rest[1] == "restart":
-            return engine_terminal("docker restart", root_helper("restart"))
-        return engine_terminal("daemon.json", root_helper("edit", os.environ.get("VISUAL") or os.environ.get("EDITOR") or ""))
+            return engine_terminal("docker restart", engine_helper("restart"))
+        return engine_terminal("daemon.json", engine_helper("edit", os.environ.get("VISUAL") or os.environ.get("EDITOR") or ""))
 
     if name == "engine-context":
         if len(rest) != 2 or rest[0] != "docker" or not NAME_RE.match(rest[1]):

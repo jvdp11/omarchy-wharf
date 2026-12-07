@@ -197,11 +197,56 @@ class Projects(unittest.TestCase):
     def test_compose_command(self):
         rt = wharf.Runtime("docker", "Docker", "/usr/bin/docker")
         project = {"name": "shop", "workdir": self.dir.name, "files": [str(self.compose), "/gone.yaml"]}
-        self.assertEqual(wharf.compose_base(rt, project),
+        files, workdir = wharf.compose_files(project)
+        self.assertEqual((files, workdir), ([str(self.compose)], self.dir.name))       # only what exists
+        self.assertEqual(wharf.compose_base(rt, "shop", files, workdir),
                          ["/usr/bin/docker", "compose", "-p", "shop", "--project-directory", self.dir.name,
                           "-f", str(self.compose)])
-        self.assertEqual(wharf.compose_base(rt, {"name": "shop", "files": ["/gone.yaml"]}),
-                         ["/usr/bin/docker", "compose", "-p", "shop"])
+        self.assertEqual(wharf.compose_base(rt, "shop"), ["/usr/bin/docker", "compose", "-p", "shop"])
+
+    def test_compose_files_need_a_yes(self):
+        from unittest import mock
+        rt = wharf.Runtime("docker", "Docker", "/usr/bin/docker")
+        project = {"rt": "docker", "name": "shop", "workdir": self.dir.name, "files": [str(self.compose)]}
+        ran = []
+        with mock.patch.object(wharf, "find_project", return_value=project), \
+                mock.patch.object(wharf, "run", side_effect=lambda cmd, timeout=0: ran.append(cmd) or (0, "", "")), \
+                mock.patch.object(wharf, "launch_terminal", side_effect=lambda title, cmd: ran.append(cmd) or True):
+            for verb in ("up", "pull", "build"):
+                r = wharf.action([rt], ["compose", "docker", verb, "shop"])
+                self.assertFalse(r["ok"])
+                self.assertEqual(r["confirm"]["files"], [str(self.compose)])
+            self.assertEqual(ran, [])                                     # a label alone runs nothing
+            # Saying yes to other paths than the ones there now does not count.
+            self.assertFalse(wharf.action([rt], ["compose-trust", "docker", "shop", self.dir.name, "/etc/passwd"])["ok"])
+            self.assertFalse(wharf.action([rt], ["compose-trust", "docker", "shop", "-", str(self.compose)])["ok"])
+            self.assertFalse(wharf.action([rt], ["compose", "docker", "up", "shop"])["ok"])
+            self.assertTrue(wharf.action([rt], ["compose-trust", "docker", "shop", self.dir.name, str(self.compose)])["ok"])
+            self.assertTrue(wharf.action([rt], ["compose", "docker", "up", "shop"])["ok"])
+            self.assertEqual(ran, [["/usr/bin/docker", "compose", "-p", "shop", "--project-directory", self.dir.name,
+                                    "-f", str(self.compose), "up", "-d"]])
+            # The label now points somewhere else: the yes does not carry over.
+            other = Path(self.dir.name) / "other.yaml"
+            other.write_text("services: {}\n")
+            project["files"] = [str(other)]
+            r = wharf.action([rt], ["compose", "docker", "up", "shop"])
+            self.assertEqual(r["confirm"]["files"], [str(other)])
+            # A symlink swapped in for the confirmed file is a different file.
+            project["files"] = [str(self.compose)]
+            self.compose.unlink()
+            self.compose.symlink_to(other)
+            self.assertIn("confirm", wharf.action([rt], ["compose", "docker", "up", "shop"]))
+            self.assertEqual(len(ran), 1)
+
+    def test_down_and_logs_go_by_name(self):
+        from unittest import mock
+        rt = wharf.Runtime("docker", "Docker", "/usr/bin/docker")
+        project = {"rt": "docker", "name": "shop", "workdir": self.dir.name, "files": [str(self.compose)]}
+        ran = []
+        with mock.patch.object(wharf, "find_project", return_value=project), \
+                mock.patch.object(wharf, "run", side_effect=lambda cmd, timeout=0: ran.append(cmd) or (0, "", "")):
+            self.assertTrue(wharf.action([rt], ["compose", "docker", "down", "shop"])["ok"])
+        self.assertEqual(ran, [["/usr/bin/docker", "compose", "-p", "shop", "down"]])     # no file from a label
 
     def test_shelf_round_trip_and_bad_entries(self):
         wharf.save_shelf({"docker:shop": {"rt": "docker", "name": "shop", "workdir": "/w", "files": ["/w/c.yaml"], "seen": 5}})
@@ -345,6 +390,17 @@ def _load(name):
 engine = _load("wharf-engine")
 
 
+def fake_root(cmd):
+    """What `sudo install -T ... -b -S .wharf-bak <new> <config>` does, without root."""
+    import shutil as _sh
+    assert cmd[0].endswith("/install") and cmd[1:11] == ["-T", "-m", "0644", "-o", "root", "-g", "root", "-b", "-S", ".wharf-bak"], cmd
+    src, dst = Path(cmd[-2]), Path(cmd[-1])
+    if dst.exists():
+        _sh.copyfile(dst, str(dst) + ".wharf-bak")
+    _sh.copyfile(src, dst)
+    return 0
+
+
 class Engine(unittest.TestCase):
     def test_log_limit_switch(self):
         self.assertFalse(wharf.log_limit("json-file", {})["on"])
@@ -367,11 +423,26 @@ class Engine(unittest.TestCase):
             f.write_text('{"bip": "10.0.0.1/24"}')
             self.assertEqual(wharf.read_daemon_json(f), ({"bip": "10.0.0.1/24"}, True))
 
-    def test_root_helper_command(self):
-        cmd = wharf.root_helper("live-restore", "on")
-        self.assertEqual(cmd[0], "sudo")
-        self.assertEqual(cmd[2:], ["-I", str(wharf.ENGINE_HELPER), "live-restore", "on"])
+    def test_helper_runs_as_the_user(self):
+        cmd = wharf.engine_helper("live-restore", "on")
+        self.assertEqual(cmd, ["/usr/bin/python3", "-I", str(wharf.ENGINE_HELPER), "live-restore", "on"])
+        self.assertNotIn("sudo", cmd)                       # no plugin code as root
         self.assertTrue(wharf.ENGINE_HELPER.exists())
+
+    def test_only_system_tools_go_to_sudo(self):
+        import contextlib, io
+        from unittest import mock
+        ran = []
+        with mock.patch.object(engine, "call", side_effect=lambda cmd: ran.append(cmd) or 0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(engine.as_root(["/usr/bin/systemctl", "restart", "docker.service"]), 0)
+            for bad in ([str(wharf.ENGINE_HELPER), "restart"], ["systemctl", "restart"], ["./x"],
+                        ["/home/me/bin/systemctl"], ["/tmp/install"], []):
+                with self.assertRaises(engine.Stop):
+                    engine.as_root(bad)
+        self.assertEqual(len(ran), 1)
+        self.assertEqual(ran[0][0], "/usr/bin/sudo")
+        self.assertEqual(ran[0][1:], ["/usr/bin/systemctl", "restart", "docker.service"])
 
     def test_switches_keep_the_rest(self):
         old = {"dns": ["1.1.1.1"], "log-opts": {"labels": "x"}}
@@ -391,24 +462,36 @@ class Engine(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
             config, backup = Path(d) / "daemon.json", Path(d) / "daemon.json.wharf-bak"
             config.write_text('{"old": true}\n')
+            ran = []
+            root = lambda cmd: ran.append(cmd) or fake_root(cmd)
             with self.assertRaises(engine.Stop):
-                engine.install("{ nope", config, backup, check=lambda p: "")
+                engine.install("{ nope", config, backup, check=lambda p: "", root=root)
             with self.assertRaises(engine.Stop):
-                engine.install("[]", config, backup, check=lambda p: "")
+                engine.install("[]", config, backup, check=lambda p: "", root=root)
             with self.assertRaises(engine.Stop):                              # dockerd says no
-                engine.install('{"new": 1}', config, backup, check=lambda p: "unknown key new")
+                engine.install('{"new": 1}', config, backup, check=lambda p: "unknown key new", root=root)
+            with self.assertRaises(engine.Stop):                              # the backup stays next to it
+                engine.install('{"new": 1}', config, Path(d) / "elsewhere", check=lambda p: "", root=root)
+            self.assertEqual(ran, [])                                         # nothing reached sudo
             self.assertEqual(config.read_text(), '{"old": true}\n')
             self.assertEqual(sorted(x.name for x in Path(d).iterdir()), ["daemon.json"])
-            engine.install('{"new": 1}', config, backup, check=lambda p: "")
+            engine.install('{"new": 1}', config, backup, check=lambda p: "", root=root)
+            self.assertEqual(len(ran), 1)
             self.assertEqual(json.loads(config.read_text()), {"new": 1})
             self.assertEqual(json.loads(backup.read_text()), {"old": True})
+            with self.assertRaises(engine.Stop):                              # sudo refused or failed
+                engine.install('{"newer": 1}', config, backup, check=lambda p: "", root=lambda cmd: 1)
+            self.assertEqual(json.loads(config.read_text()), {"new": 1})
 
-    def test_helper_refuses_without_root_and_odd_arguments(self):
-        import contextlib, io, os
+    def test_helper_refuses_root_and_odd_arguments(self):
+        import contextlib, io
+        from unittest import mock
         with contextlib.redirect_stdout(io.StringIO()):
-            if os.geteuid() != 0:
+            with mock.patch.object(engine.os, "geteuid", return_value=0):
                 self.assertEqual(engine.main(["restart"]), 2)
             self.assertEqual(engine.main(["--help"]), 0)
+            self.assertEqual(engine.main(["explode"]), 2)
+            self.assertEqual(engine.main(["boot", "maybe"]), 2)
 
     def test_validate_fails_closed_when_dockerd_missing(self):
         import tempfile
@@ -420,8 +503,8 @@ class Engine(unittest.TestCase):
                 err = engine.validate(cfg)
             self.assertIn("dockerd not found", err)
 
-    def test_install_refuses_symlinks_and_preserves_mode(self):
-        import contextlib, io, os, stat, tempfile
+    def test_install_refuses_symlinks(self):
+        import contextlib, io, tempfile
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
             root = Path(d)
             target = root / "secret.json"
@@ -429,7 +512,7 @@ class Engine(unittest.TestCase):
             config_link = root / "daemon-link.json"
             config_link.symlink_to(target)
             with self.assertRaises(engine.Stop):
-                engine.install('{"a": 1}', config_link, root / "bak", check=lambda p: "")
+                engine.install('{"a": 1}', config_link, root / "daemon-link.json.wharf-bak", check=lambda p: "", root=fake_root)
             self.assertEqual(target.read_text(), '{"keep": true}\n')
 
             config = root / "daemon.json"
@@ -437,19 +520,14 @@ class Engine(unittest.TestCase):
             backup_link.symlink_to(target)
             config.write_text('{"old": true}\n')
             with self.assertRaises(engine.Stop):
-                engine.install('{"a": 1}', config, backup_link, check=lambda p: "")
-            backup_link.unlink()
+                engine.install('{"a": 1}', config, backup_link, check=lambda p: "", root=fake_root)
+            self.assertEqual(target.read_text(), '{"keep": true}\n')
 
-            os.chmod(config, 0o600)
-            engine.install('{"new": 1}', config, backup_link, check=lambda p: "")
-            self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(backup_link.stat().st_mode), 0o600)
-
-    def test_pick_editor_ignores_custom_when_disallowed(self):
+    def test_pick_editor(self):
         from unittest import mock
-        with mock.patch.object(engine.shutil, "which", side_effect=lambda name, path=None: "/usr/bin/" + name if name in ("evil", "nano") else None):
-            self.assertEqual(engine.pick_editor("evil", allow_custom=False), ["/usr/bin/nano"])
-            self.assertEqual(engine.pick_editor("evil --wait", allow_custom=True), ["/usr/bin/evil", "--wait"])
+        with mock.patch.object(engine.shutil, "which", side_effect=lambda name, path=None: "/usr/bin/" + name if name in ("code", "nano") else None):
+            self.assertEqual(engine.pick_editor("missing"), ["/usr/bin/nano"])
+            self.assertEqual(engine.pick_editor("code --wait"), ["/usr/bin/code", "--wait"])
 
 
 class SecurityAndRegressions(unittest.TestCase):
