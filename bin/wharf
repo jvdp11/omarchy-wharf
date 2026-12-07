@@ -1697,7 +1697,7 @@ def docker_engine(rt: Runtime) -> dict:
     mirrors = (info.get("RegistryConfig") or {}).get("Mirrors") or []
     warnings = [text(w, 200) for w in (info.get("Warnings") or [])[:4]]
     if local and not readable:
-        warnings.append("daemon.json cannot be read as JSON, so its switches are hidden. Fix it with Edit.")
+        warnings.append("daemon.json is private to root or not valid JSON, so the log switch is hidden. Edit still opens it.")
     return {
         "ok": True, "rt": rt.key, "name": rt.name, "version": text(info.get("ServerVersion"), 40),
         "local": local, "state": active if local else "remote" if current["endpoint"].startswith(("tcp:", "ssh:", "http:", "https:")) else "running",

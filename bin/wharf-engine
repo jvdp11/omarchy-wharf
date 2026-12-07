@@ -13,7 +13,10 @@ hands only the last step to the system's own tools through sudo, each printed
 before it runs:
 
     sudo /usr/bin/systemctl enable|disable|reload|restart docker.service
-    sudo /usr/bin/install -T -m 0644 -o root -g root -b -S .wharf-bak <new> /etc/docker/daemon.json
+    sudo /usr/bin/install -T -m <mode> -o <owner> -g <group> -b -S .wharf-bak <new> /etc/docker/daemon.json
+
+The new file gets the mode, owner and group of the one it replaces (0644 root when
+there was none), and the old file is moved aside unchanged as the backup.
 
 A new daemon.json is checked with `dockerd --validate` first, the old one stays
 next to it as daemon.json.wharf-bak, and nothing restarts without asking.
@@ -23,6 +26,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -77,12 +81,38 @@ def as_root(cmd: list[str]) -> int:
     return call([system_bin("sudo")] + cmd)
 
 
-def load(path: Path = CONFIG) -> dict:
+def read_config(path: Path = CONFIG) -> str | None:
+    """The settings as text, None when there are none. A file private to root is read
+    with the system's `cat` through sudo, so it can stay private."""
     try:
-        data = json.loads(path.read_text())
+        return path.read_text(encoding="utf-8")
     except FileNotFoundError:
+        return None
+    except PermissionError:
+        say(f"{path} is private to root.")
+        cmd = [system_bin("sudo"), system_bin("cat"), "--", str(path)]
+        say("  $ " + " ".join(cmd))
+        try:
+            p = subprocess.run(cmd, stdout=subprocess.PIPE)
+        except OSError as e:
+            raise Stop(f"Could not read {path}: {e}")
+        if p.returncode != 0 or len(p.stdout) > MAX_EDIT_BYTES:
+            raise Stop(f"Could not read {path}.")
+        try:
+            return p.stdout.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise Stop(f"{path} is not valid UTF-8: {e}")
+    except (OSError, UnicodeDecodeError) as e:
+        raise Stop(f"Could not read {path}: {e}")
+
+
+def load(path: Path = CONFIG) -> dict:
+    raw = read_config(path)
+    if raw is None:
         return {}
-    except (OSError, ValueError) as e:
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
         raise Stop(f"{path} cannot be read as JSON ({e}). Fix it first with Edit daemon.json.")
     if not isinstance(data, dict):
         raise Stop(f"{path} is not a JSON object. Fix it first with Edit daemon.json.")
@@ -126,6 +156,20 @@ def validate(path: Path) -> str:
     return "" if p.returncode == 0 else (p.stderr or p.stdout).decode("utf-8", "replace").strip()[-600:]
 
 
+def access_of(config: Path) -> tuple[str, str, str]:
+    """Mode, owner and group for the new settings: those of the file it replaces, never wider.
+    With no file yet it gets what a new file in /etc has by default."""
+    try:
+        st = os.lstat(config)
+    except FileNotFoundError:
+        return "0644", "root", "root"
+    except OSError as e:
+        raise Stop(f"Could not look at {config}: {e}")
+    if not stat.S_ISREG(st.st_mode):
+        raise Stop(f"{config} is not a regular file; refusing to replace it.")
+    return format(stat.S_IMODE(st.st_mode) & 0o644, "04o"), str(st.st_uid), str(st.st_gid)
+
+
 def install(content: str, config: Path = CONFIG, backup: Path = BACKUP, check=validate, root=as_root):
     """Put new settings in place: checked here first, then copied by the system's `install`,
     which keeps the old file as the backup."""
@@ -143,11 +187,15 @@ def install(content: str, config: Path = CONFIG, backup: Path = BACKUP, check=va
     work = Path(tempfile.mkdtemp(prefix="wharf-daemon-", dir=os.environ.get("XDG_RUNTIME_DIR") or None))
     try:
         fresh = work / "daemon.json"
-        fresh.write_text(content if content.endswith("\n") else content + "\n", encoding="utf-8")
+        fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content if content.endswith("\n") else content + "\n")
         problem = check(fresh)
         if problem:
             raise Stop("Docker does not accept these settings:\n  " + problem.replace("\n", "\n  "))
-        rc = root([system_bin("install"), "-T", "-m", "0644", "-o", "root", "-g", "root",
+        mode, owner, group = access_of(config)
+        # -b moves the old file aside as it is, so the backup keeps its own mode and owner.
+        rc = root([system_bin("install"), "-T", "-m", mode, "-o", owner, "-g", group,
                    "-b", "-S", BACKUP_SUFFIX, str(fresh), str(config)])
         if rc != 0:
             raise Stop(f"Could not write {config}.")
@@ -238,14 +286,15 @@ def edit(wanted: str) -> int:
     editor = pick_editor(wanted)
     if CONFIG.is_symlink():
         raise Stop(f"{CONFIG} is a symlink; refusing to edit.")
-    try:
-        before = CONFIG.read_text(encoding="utf-8") if CONFIG.exists() else "{\n}\n"
-    except (OSError, UnicodeDecodeError) as e:
-        raise Stop(f"Could not read {CONFIG}: {e}")
+    before = read_config()
+    if before is None:
+        before = "{\n}\n"
     work = Path(tempfile.mkdtemp(prefix="wharf-edit-", dir=os.environ.get("XDG_RUNTIME_DIR") or None))
     copy = work / "daemon.json"
     try:
-        copy.write_text(before, encoding="utf-8")
+        fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)     # your copy stays yours alone
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(before)
         while True:
             try:
                 subprocess.run(editor + [str(copy)], cwd=str(work))

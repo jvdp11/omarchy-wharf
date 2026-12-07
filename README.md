@@ -91,11 +91,14 @@ for your password:
 
 ```
 sudo /usr/bin/systemctl enable|disable|reload|restart docker.service
-sudo /usr/bin/install -T -m 0644 -o root -g root -b -S .wharf-bak <new> /etc/docker/daemon.json
+sudo /usr/bin/install -T -m <mode> -o <owner> -g <group> -b -S .wharf-bak <new> /etc/docker/daemon.json
 ```
 
 - A new `daemon.json` must pass `dockerd --validate` before it is handed over.
-- The old one is kept next to it as `daemon.json.wharf-bak`.
+- The new file gets the mode, owner and group of the one it replaces, never
+  wider. A `daemon.json` that is private to root stays private, and is read
+  with `sudo /usr/bin/cat`.
+- The old one is moved aside unchanged as `daemon.json.wharf-bak`.
 - Nothing restarts without asking first, and you are told how many running
   containers would stop.
 

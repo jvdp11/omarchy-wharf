@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "jvdp.wharf",
   "name": "Wharf",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "author": "jvdp",
   "license": "MIT",
   "description": "Containers in the Omarchy bar, for Docker, Podman and containerd: a yard of every container, compose projects with up, down, pull and rebuild, live CPU and memory, logs, environment, processes, ports, images, volumes, clean-up, and crash and health notifications.",

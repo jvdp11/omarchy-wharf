@@ -393,11 +393,14 @@ engine = _load("wharf-engine")
 def fake_root(cmd):
     """What `sudo install -T ... -b -S .wharf-bak <new> <config>` does, without root."""
     import shutil as _sh
-    assert cmd[0].endswith("/install") and cmd[1:11] == ["-T", "-m", "0644", "-o", "root", "-g", "root", "-b", "-S", ".wharf-bak"], cmd
+    import os as _os
+    assert cmd[0].endswith("/install") and cmd[1:3] == ["-T", "-m"] and cmd[4] == "-o" and cmd[6] == "-g" \
+        and cmd[8:11] == ["-b", "-S", ".wharf-bak"], cmd
     src, dst = Path(cmd[-2]), Path(cmd[-1])
     if dst.exists():
-        _sh.copyfile(dst, str(dst) + ".wharf-bak")
+        _os.replace(dst, str(dst) + ".wharf-bak")           # -b moves the old file aside as it is
     _sh.copyfile(src, dst)
+    _os.chmod(dst, int(cmd[3], 8))
     return 0
 
 
@@ -522,6 +525,44 @@ class Engine(unittest.TestCase):
             with self.assertRaises(engine.Stop):
                 engine.install('{"a": 1}', config, backup_link, check=lambda p: "", root=fake_root)
             self.assertEqual(target.read_text(), '{"keep": true}\n')
+
+    def test_install_never_widens_access(self):
+        import contextlib, io, os, stat, tempfile
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            config, backup = Path(d) / "daemon.json", Path(d) / "daemon.json.wharf-bak"
+            ran = []
+            root = lambda cmd: ran.append(cmd) or fake_root(cmd)
+            for mode, want in ((0o600, "0600"), (0o640, "0640"), (0o644, "0644"), (0o666, "0644"), (0o400, "0400")):
+                for old in (config, backup):
+                    if old.exists():
+                        old.unlink()
+                config.write_text('{"old": true}\n')
+                os.chmod(config, mode)
+                engine.install('{"new": 1}', config, backup, check=lambda p: "", root=root)
+                cmd = ran[-1]
+                self.assertEqual(cmd[3], want)                                   # never wider than it was
+                self.assertEqual((cmd[5], cmd[7]), (str(os.getuid()), str(os.getgid())))   # owner and group kept
+                self.assertEqual(stat.S_IMODE(config.stat().st_mode), int(want, 8))
+                self.assertEqual(stat.S_IMODE(backup.stat().st_mode), mode)       # the backup is the old file itself
+                src = Path(cmd[-2])
+                self.assertFalse(src.exists())                                    # the working copy is gone
+            config.unlink()
+            self.assertEqual(engine.access_of(config), ("0644", "root", "root"))  # nothing to preserve yet
+            os.mkfifo(config)
+            with self.assertRaises(engine.Stop):
+                engine.access_of(config)
+
+    def test_private_settings_are_read_through_sudo(self):
+        import contextlib, io, types
+        from unittest import mock
+        ran = []
+        def run(cmd, **kw):
+            ran.append(cmd)
+            return types.SimpleNamespace(returncode=0, stdout=b'{"bip": "x"}')
+        with mock.patch.object(engine.Path, "read_text", side_effect=PermissionError()), \
+                mock.patch.object(engine.subprocess, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(engine.load(Path("/etc/docker/daemon.json")), {"bip": "x"})
+        self.assertEqual(ran, [["/usr/bin/sudo", "/usr/bin/cat", "--", "/etc/docker/daemon.json"]])
 
     def test_pick_editor(self):
         from unittest import mock
