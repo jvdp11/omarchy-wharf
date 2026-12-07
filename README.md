@@ -58,8 +58,14 @@ uses can be removed one at a time, after a warning that its data goes with it.
 or is stopped by the kernel for using too much memory. A restart loop is
 reported once per ten minutes.
 
-**Keys:** arrows move, left and right fold a project, Enter opens, `/` filters,
-Esc goes back.
+**Right click** a container (in the list, on a project page or in the yard) for
+its actions: open, open its port, follow logs, a shell, restart, stop or start,
+pause, kill, copy name, ID or image, and remove once it is stopped. Right click
+a project for up, restart, stop, down, logs, pull, rebuild and its folder. Kill,
+Down and Remove ask once more in the menu.
+
+**Keys:** arrows move, left and right fold a project, Enter opens, `M` opens the
+menu of the selected row, `/` filters, Esc goes back.
 
 ## Requirements
 

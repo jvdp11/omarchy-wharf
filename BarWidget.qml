@@ -136,6 +136,8 @@ Panel {
           accentColor: root.accentColor
           fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
           viewHeight: Style.space(820)
+          viewTop: panelFlick.contentY
+          viewShown: panelFlick.height
           onCloseRequested: root.close()
           onFocusBack: keyCatcher.forceActiveFocus()
           onScrollTop: panelFlick.contentY = 0

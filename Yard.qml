@@ -16,6 +16,7 @@ Flow {
 
   signal picked(var container)
   signal pointed(var container, var group)
+  signal menu(var container, var item, real px, real py)   // right click: where to open the menu
 
   spacing: Style.space(12)
 
@@ -119,6 +120,10 @@ Flow {
             }
           }
           TapHandler { onTapped: if (block.c) yard.picked(block.c) }
+          TapHandler {
+            acceptedButtons: Qt.RightButton
+            onTapped: function(point) { if (block.c) yard.menu(block.c, block, point.position.x, point.position.y) }
+          }
         }
       }
 

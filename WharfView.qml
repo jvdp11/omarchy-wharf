@@ -22,10 +22,13 @@ Item {
   property color warnColor: Commons.Color.warning
   property string fontFamily: Style.font.family
   property real viewHeight: Style.space(700)           // room the host gives; long lists size to it
+  property real viewTop: 0                             // the part of this view that is on screen,
+  property real viewShown: 0                           // for the right-click menu to stay inside (0 = all of it)
 
   signal closeRequested()
   signal focusBack()                 // typing is done: keys go to the panel again
   signal scrollTop()
+  signal menuRequested(string key)   // the row under the keyboard cursor opens its menu
 
   readonly property color muted: Qt.darker(fg, 1.4)
   readonly property bool lightTheme: Commons.Color.background.hslLightness > 0.55
@@ -94,6 +97,7 @@ Item {
   // ---- navigation -----------------------------------------------------------------
 
   function clearPage() {
+    closeMenu()
     stamp++
     confirm = ""
     notice = ""
@@ -113,6 +117,7 @@ Item {
 
   // false when there is nowhere to go back to: the host closes the panel.
   function back() {
+    if (menu) { closeMenu(); return true }
     if (filterText !== "" && page === "main") { filterText = ""; return true }
     if (trail.length === 0) return false
     var t = trail.slice(), last = t.pop()
@@ -448,6 +453,15 @@ Item {
   }
 
   function move(dx, dy) {
+    if (menu) {
+      var rows = []
+      for (var m = 0; m < menuItems.length; m++) if (!menuItems[m].line) rows.push(m)
+      if (dy !== 0 && rows.length > 0) {
+        var at = rows.indexOf(menuIndex)
+        menuIndex = rows[(at < 0 ? (dy > 0 ? 0 : rows.length - 1) : at + dy + rows.length) % rows.length]
+      }
+      return
+    }
     if (page !== "main" || navKeys.length === 0) return
     var i = navKeys.indexOf(cursorKey)
     if (dy !== 0) { cursorKey = navKeys[Math.max(0, Math.min(navKeys.length - 1, i < 0 ? (dy > 0 ? 0 : navKeys.length - 1) : i + dy))]; return }
@@ -458,6 +472,7 @@ Item {
   }
 
   function activate() {
+    if (menu) { if (menuIndex >= 0 && menuItems[menuIndex]) runMenu(menuItems[menuIndex].key); return }
     if (page !== "main") return
     if (cursorKey.indexOf("c:") === 0) show(cursorKey.slice(2))
     else if (cursorKey.indexOf("g:") === 0) showProject(cursorKey.slice(2))
@@ -469,8 +484,117 @@ Item {
 
   // A printable key outside a text field: "/" starts filtering.
   function typed(text) {
+    if (menu) return
+    if (page === "main" && text === "m" && cursorKey !== "") { menuRequested(cursorKey); return }
     if (page === "main" && text === "/") filterField.forceActiveFocus()
     else if (page === "detail" && text === "/" && detailTab === "logs") logFilterField.forceActiveFocus()
+  }
+
+  // ---- right-click menu -----------------------------------------------------------
+  // One menu for a container and one for a project, on every place they show up.
+  // It keeps only ids, so its rows follow the container as its state changes.
+
+  property var menu: null               // { kind: "container" | "project", id, x, y }
+  property int menuIndex: -1            // the row under the keyboard cursor
+  property string menuArmed: ""         // the row waiting for a second click
+
+  readonly property var menuContainer: menu && menu.kind === "container" && svc ? svc.find(menu.id) : null
+  readonly property var menuGroup: {
+    if (!menu) return null
+    for (var i = 0; i < groupList.length; i++) {
+      var g = groupList[i]
+      if (menu.kind === "project" && g.key === menu.id) return g
+      if (menu.kind === "container") for (var j = 0; j < g.containers.length; j++) if (g.containers[j].id === menu.id) return g
+    }
+    return null
+  }
+  onMenuContainerChanged: if (menu && menu.kind === "container" && !menuContainer) closeMenu()
+  onMenuGroupChanged: if (menu && menu.kind === "project" && !menuGroup) closeMenu()
+
+  readonly property var menuItems: {
+    var out = []
+    function add(key, text, sure) { out.push({ key: key, text: text, sure: !!sure }) }
+    function line() { if (out.length > 0 && !out[out.length - 1].line) out.push({ line: true }) }
+    var c = menuContainer, g = menuGroup
+    if (c) {
+      var up = isUp(c), running = c.state === "running"
+      if (!(page === "detail" && detailId === c.id)) add("open", "Open")
+      if (up && c.ports.length > 0) add("port", "Open localhost:" + c.ports[0].host)
+      if (running) { add("logs", "Follow logs"); add("shell", "Open a shell") }
+      line()
+      if (up) add("restart", "Restart")
+      add(up ? "stop" : "start", up ? "Stop" : "Start")
+      if (running) add("pause", "Pause")
+      if (c.state === "paused") add("unpause", "Resume")
+      if (up) add("kill", "Kill", true)
+      line()
+      add("copyName", "Copy name")
+      add("copyId", "Copy ID")
+      add("copyImage", "Copy image")
+      if (g && !g.standalone && !(page === "project" && projectKey === g.key)) add("project", "Go to " + g.name)
+      if (!up) { line(); add("remove", "Remove", true) }
+    } else if (g && menu.kind === "project") {
+      var stopped = g.containers.some(function(x) { return !isUp(x) })
+      if (!(page === "project" && projectKey === g.key)) add("openProject", "Open")
+      if (g.compose) add("up", "Up")
+      else if (stopped) add("startAll", "Start all")
+      if (g.running > 0) { add("restartAll", "Restart"); add("stopAll", "Stop") }
+      if (g.compose) add("down", "Down", true)
+      line()
+      if (g.compose) { add("composeLogs", "Follow logs"); add("pull", "Pull images"); add("build", "Rebuild") }
+      if (g.workdir) add("folder", "Open folder")
+      if (!g.standalone) add("copyProject", "Copy name")
+    }
+    while (out.length > 0 && out[out.length - 1].line) out.pop()
+    return out
+  }
+
+  // `item` and the point in it where the menu should open.
+  function openMenu(kind, id, item, px, py) {
+    if (!id || !item) return
+    var p = item.mapToItem(root, px, py)
+    menuIndex = -1
+    menuArmed = ""
+    menu = { kind: kind, id: id, x: p.x, y: p.y }
+  }
+
+  function closeMenu() {
+    if (!menu) return
+    menu = null
+    menuIndex = -1
+    menuArmed = ""
+  }
+
+  function runMenu(key) {
+    var c = menuContainer, g = menuGroup, item = null
+    for (var i = 0; i < menuItems.length; i++) if (menuItems[i].key === key) item = menuItems[i]
+    if (!item || !svc || (!c && !g)) { closeMenu(); return }
+    if (item.sure && menuArmed !== key) { menuArmed = key; menuIndex = menuItems.indexOf(item); return }
+    closeMenu()
+    if (c) {
+      var name = c.name
+      if (key === "open") show(c.id)
+      else if (key === "port") { svc.openPort(c.ports[0].host); closeRequested() }
+      else if (key === "logs" || key === "shell") { svc.query("term", [c.rt, key, c.id], function(r) {}); closeRequested() }
+      else if (key === "remove") svc.act("remove", c.rt, [c.id], function(r) { if (r.ok) root.say("Removed " + name) })
+      else if (["start", "stop", "restart", "pause", "unpause", "kill"].indexOf(key) >= 0) svc.act(key, c.rt, [c.id])
+      else if (key === "copyName") { svc.copy(c.name); say("Copied name") }
+      else if (key === "copyId") { svc.copy(c.id); say("Copied ID") }
+      else if (key === "copyImage") { svc.copy(c.image); say("Copied image") }
+      else if (key === "project" && g) showProject(g.key)
+      return
+    }
+    if (key === "openProject") showProject(g.key)
+    else if (key === "up" || key === "down") svc.compose(key, g.rt, g.name)
+    else if (key === "startAll") svc.act("start", g.rt, ids(g, function(x) { return !root.isUp(x) }))
+    else if (key === "restartAll") svc.act("restart", g.rt, ids(g, isUp))
+    else if (key === "stopAll") svc.act("stop", g.rt, ids(g, isUp))
+    else if (key === "composeLogs" || key === "pull" || key === "build") {
+      svc.compose(key === "composeLogs" ? "logs" : key, g.rt, g.name)
+      closeRequested()
+    }
+    else if (key === "folder") { svc.openPath(g.workdir); closeRequested() }
+    else if (key === "copyProject") { svc.copy(g.name); say("Copied name") }
   }
 
   Timer { id: noticeTimer; interval: 5000; onTriggered: root.notice = "" }
@@ -792,7 +916,17 @@ Item {
     MouseArea {
       anchors.fill: parent
       cursorShape: Qt.PointingHandCursor
-      onClicked: if (row.c) root.show(row.c.id)
+      acceptedButtons: Qt.LeftButton | Qt.RightButton
+      onClicked: function(mouse) {
+        if (!row.c) return
+        if (mouse.button === Qt.RightButton) root.openMenu("container", row.c.id, row, mouse.x, mouse.y)
+        else root.show(row.c.id)
+      }
+    }
+    Connections {
+      target: root
+      enabled: row.current
+      function onMenuRequested(key) { if (row.c && key === "c:" + row.c.id) root.openMenu("container", row.c.id, row, rowText.x, row.height) }
     }
 
     StateDot {
@@ -1025,6 +1159,7 @@ Item {
           groups: root.groupList
           animate: root.opened
           onPicked: function(c) { root.show(c.id) }
+          onMenu: function(c, item, px, py) { root.openMenu("container", c.id, item, px, py) }
           onPointed: function(c, g) { root.hovered = c ? { c: c, g: g } : null }
         }
         // The quay they stand on.
@@ -1222,7 +1357,17 @@ Item {
               MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
-                onClicked: if (groupBox.g) root.toggleGroup(groupBox.g)
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                onClicked: function(mouse) {
+                  if (!groupBox.g) return
+                  if (mouse.button === Qt.RightButton) root.openMenu("project", groupBox.g.key, groupHead, mouse.x, mouse.y)
+                  else root.toggleGroup(groupBox.g)
+                }
+              }
+              Connections {
+                target: root
+                enabled: groupHead.current
+                function onMenuRequested(key) { if (groupBox.g && key === "g:" + groupBox.g.key) root.openMenu("project", groupBox.g.key, groupHead, headName.x, groupHead.height) }
               }
               // The project's colour, as in the yard.
               Rectangle {
@@ -2442,7 +2587,7 @@ Item {
         Head { width: parent.width; text: "KEYS" }
         Note {
           width: parent.width
-          text: "↑ ↓ move · ← → fold a project · Enter opens · / filters · Esc goes back"
+          text: "↑ ↓ move · ← → fold a project · Enter opens · M or right click for actions · / filters · Esc goes back"
         }
         PanelSeparator { foreground: root.fg }
         Repeater {
@@ -2563,6 +2708,98 @@ Item {
         active: thing.armed
         enabled: root.working === ""
         onClicked: root.removeThing(thing.action, thing.target, thing.title)
+      }
+    }
+  }
+
+  // ---- the right-click menu itself ---------------------------------------------------
+  // A click anywhere else puts it away, and so does scrolling.
+  MouseArea {
+    anchors.fill: parent
+    z: 50
+    visible: !!root.menu
+    acceptedButtons: Qt.AllButtons
+    onPressed: root.closeMenu()
+    onWheel: function(wheel) { root.closeMenu(); wheel.accepted = false }
+  }
+  BorderSurface {
+    id: menuBox
+    readonly property real roomTop: root.viewShown > 0 ? root.viewTop : 0
+    readonly property real roomBottom: root.viewShown > 0 ? root.viewTop + root.viewShown : root.height
+    z: 51
+    visible: !!root.menu && root.menuItems.length > 0
+    width: Math.min(root.width - Style.space(8), Math.max(Style.space(170), menuRows.widest) + padding * 2)
+    height: menuRows.implicitHeight + padding * 2
+    x: root.menu ? Math.max(Style.space(4), Math.min(root.width - width - Style.space(4), root.menu.x)) : 0
+    y: root.menu ? Math.max(roomTop + Style.space(4), Math.min(roomBottom - height - Style.space(4), root.menu.y)) : 0
+    radius: Style.cornerRadius
+    color: Commons.Color.popups.background
+    borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Style.normalBorderWidth)
+    padding: Style.spacing.sm
+
+    // Clicks between the rows stay in the menu.
+    MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
+
+    Column {
+      id: menuRows
+      property real widest: 0
+      x: menuBox.contentLeftInset
+      y: menuBox.contentTopInset
+      width: menuBox.width - menuBox.contentLeftInset - menuBox.contentRightInset
+
+      Repeater {
+        id: menuRepeater
+        model: root.menuItems
+        onItemAdded: function(index, item) { menuRows.measure() }
+        onItemRemoved: function(index, item) { menuRows.measure() }
+        delegate: Item {
+          id: menuEntry
+          required property var modelData
+          required property int index
+          readonly property bool line: !!modelData.line
+          readonly property bool armed: !line && root.menuArmed === modelData.key
+          readonly property real wanted: line ? 0 : menuRow.contentWidth
+          width: menuRows.width
+          height: line ? Style.space(9) : menuRow.height
+          onWantedChanged: menuRows.measure()
+
+          Rectangle {
+            visible: menuEntry.line
+            anchors.verticalCenter: parent.verticalCenter
+            x: Style.space(4)
+            width: parent.width - Style.space(8)
+            height: 1
+            color: Qt.alpha(Commons.Color.popups.text, 0.14)
+          }
+          PopupMenuRow {
+            id: menuRow
+            visible: !menuEntry.line
+            width: parent.width
+            text: menuEntry.line ? "" : (menuEntry.armed ? "Sure? " + menuEntry.modelData.text : menuEntry.modelData.text)
+            highlighted: menuEntry.armed || root.menuIndex === menuEntry.index
+            onTriggered: root.runMenu(menuEntry.modelData.key)
+            onHoveredChanged: if (hovered) root.menuIndex = -1
+          }
+          // Trouble colour on the row that asks once more.
+          Rectangle {
+            visible: menuEntry.armed
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.space(3)
+            height: parent.height - Style.space(10)
+            radius: width / 2
+            color: root.accentColor
+          }
+        }
+      }
+
+      function measure() {
+        var w = 0
+        for (var i = 0; i < menuRepeater.count; i++) {
+          var it = menuRepeater.itemAt(i)
+          if (it) w = Math.max(w, it.wanted)
+        }
+        widest = w
       }
     }
   }
