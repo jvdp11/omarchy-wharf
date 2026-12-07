@@ -1,0 +1,109 @@
+#!/bin/bash
+# Screenshot of the Wharf panel's content with made-up containers, without
+# touching the running bar: tools/look [--out file.png] [--wait seconds] [--real] [property=value]...
+# (--real shows this machine's own containers)
+#   tools/look show=0 detailTab=logs
+# Draws WharfView in a plain floating window, the way `omarchy agent look plugin`
+# draws a bar widget. Properties are set on the view; "show=<id>" and
+# "project=<key>" open a container or a project the way a click would.
+set -uo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+out=/tmp/wharf-look.png wait=4 sets="{}" demo=1
+while (( $# )); do
+  case $1 in
+    --out) out=$2; shift 2 ;;
+    --wait) wait=$2; shift 2 ;;
+    --real) demo=0; shift ;;
+    *=*) sets=$(jq -c --arg k "${1%%=*}" --arg v "${1#*=}" '. + {($k): ($v | try fromjson catch $v)}' <<<"$sets"); shift ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/config"
+for item in "$OMARCHY_PATH"/shell/*; do
+  [[ $(basename "$item") == "shell.qml" ]] || ln -s "$item" "$work/config/$(basename "$item")"
+done
+ln -s "$here" "$work/config/wharf"
+cat > "$work/config/shell.qml" <<QML
+import QtQuick
+import Quickshell
+import qs.Commons as Commons
+import "wharf" as Wharf
+
+ShellRoot {
+  id: root
+  property int step: 0
+  Wharf.Service { id: service }
+  FloatingWindow {
+    implicitWidth: 520
+    implicitHeight: 1000
+    color: Commons.Color.background
+    Rectangle {
+      id: frame
+      width: 500
+      height: Math.min(980, view.implicitHeight + 32)
+      color: Commons.Color.background
+      clip: true
+      Wharf.WharfView {
+        id: view
+        x: 16; y: 16
+        width: parent.width - 32
+        svc: service
+        opened: root.step > 0
+        viewHeight: 820
+      }
+    }
+  }
+  Timer {
+    interval: 500
+    repeat: true
+    running: true
+    onTriggered: {
+      root.step++
+      if (root.step === 2) {
+        service.watchStats(true)
+        var sets = $sets
+        for (var key in sets) {
+          if (key === "show") view.show(service.groups[0].containers[sets[key]].id)   // show=<n>: the nth container of the first project
+          else if (key === "project") view.showProject(sets[key])
+          else if (key === "hover") view.hovered = { c: service.groups[0].containers[1], g: service.groups[0] }
+          else if (key in view) view[key] = sets[key]
+          else console.log("LOOK_ERROR no property " + key)
+        }
+        if (sets.detailTab === "top") view.loadProcs()
+        if (sets.page === "disk" || sets.diskTab) { view.page = "disk"; view.diskTab = sets.diskTab || "overview"; view.inventory = null; view.measure() }
+      }
+      if (root.step === $(( wait * 2 ))) frame.grabToImage(function(result) {
+        result.saveToFile("$work/shot.png")
+        console.log("LOOK_SAVED")
+        Qt.quit()
+      })
+    }
+  }
+}
+QML
+# With the display off nothing on screen draws: render offscreen, as the
+# Omarchy look tools do for a widget without a popup.
+if hyprctl monitors -j | jq -e 'any(.[]; .dpmsStatus)' >/dev/null; then
+  command="export HOME=${HOME@Q} OMARCHY_PATH=${OMARCHY_PATH@Q} WHARF_DEMO=$demo QT_QPA_PLATFORMTHEME= QT_STYLE_OVERRIDE=; exec timeout 30 quickshell -p ${work@Q}/config --no-color >${work@Q}/log 2>&1"
+  hyprctl dispatch "hl.dsp.exec_cmd($(jq -Rn --arg c "bash -c ${command@Q}" '$c'), { float = true, no_initial_focus = true })" >/dev/null
+else
+  WHARF_DEMO=$demo QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QPA_PLATFORMTHEME= QT_STYLE_OVERRIDE= \
+    timeout 30 quickshell -p "$work/config" --no-color >"$work/log" 2>&1 </dev/null &
+fi
+for _ in {1..60}; do
+  grep -qE "LOOK_SAVED" "$work/log" 2>/dev/null && break
+  sleep 0.5
+done
+sleep 0.3
+pgrep -f -- "quickshell -p $work/config" | xargs -r kill 2>/dev/null
+grep -E "WARN|ERROR|LOOK_ERROR" "$work/log" | grep -v "outside of the config folder" | sed -E 's/^ *(WARN|ERROR)[^:]*: //' | sort -u | head -25
+if [[ -s $work/shot.png ]]; then
+  cp "$work/shot.png" "$out"
+  echo "screenshot: $out"
+else
+  echo "nothing was drawn" >&2
+  tail -15 "$work/log" >&2
+  exit 1
+fi
