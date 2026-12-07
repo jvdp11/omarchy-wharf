@@ -75,6 +75,7 @@ Item {
   property var inventory: null
   property var engines: null            // Settings: [{rt, name, version, state, summary, switches, facts, actions, contexts, warnings}]
   property bool enginesBusy: false
+  property string settingsTab: "general"   // general | <runtime>
   property bool measuring: false
   property string working: ""           // the clean-up or removal that runs
   property int stamp: 0
@@ -915,67 +916,86 @@ Item {
     }
   }
 
-  // A framed group on the Settings page.
-  component Card: Rectangle {
-    id: card
-    default property alias content: cardColumn.data
-    property color tint: root.fg
+  // ---- Settings page ----
+  component SettingsHeading: Text {
     width: parent ? parent.width : 0
-    implicitHeight: cardColumn.implicitHeight + Style.space(20)
-    radius: Style.cornerRadius
-    color: Qt.alpha(card.tint, 0.04)
-    border.width: 1
-    border.color: Qt.alpha(card.tint, 0.16)
+    color: root.fg
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.body
+    font.bold: true
+    textFormat: Text.PlainText
+  }
+
+  // A setting: what it is and what it does on the left, its control on the right.
+  component SettingRow: Item {
+    id: setting
+    property string label: ""
+    property string hint: ""
+    default property alias content: holder.data
+    width: parent ? parent.width : 0
+    implicitHeight: Math.max(words.implicitHeight, holder.height) + Style.space(4)
     Column {
-      id: cardColumn
-      x: Style.space(10)
-      y: Style.space(10)
-      width: parent.width - Style.space(20)
-      spacing: Style.space(6)
+      id: words
+      anchors.left: parent.left
+      anchors.right: holder.left
+      anchors.rightMargin: Style.space(14)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(2)
+      BodyText { width: parent.width; text: setting.label; wrapMode: Text.WordWrap; elide: Text.ElideNone }
+      Note { visible: text !== ""; width: parent.width; text: setting.hint }
+    }
+    Item {
+      id: holder
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(2)
+      anchors.verticalCenter: parent.verticalCenter
+      width: childrenRect.width
+      height: childrenRect.height
     }
   }
 
-  // Its heading: mark, name, a quiet note, and a state on the right.
-  component CardTitle: Item {
-    id: cardTitle
-    property string glyph: ""
-    property string title: ""
-    property string note: ""
-    property string badge: ""
-    property color badgeColor: root.liveColor
-    width: parent ? parent.width : 0
-    implicitHeight: cardName.implicitHeight + Style.space(4)
-    Glyph { id: cardGlyph; anchors.left: parent.left; anchors.leftMargin: Style.space(8); anchors.verticalCenter: parent.verticalCenter
-      text: cardTitle.glyph; font.pixelSize: Style.font.body }
-    Text {
-      id: cardName
-      anchors.left: cardGlyph.right
-      anchors.leftMargin: Style.space(8)
-      anchors.verticalCenter: parent.verticalCenter
-      text: cardTitle.title
-      color: root.fg
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.subtitle
-      font.bold: true
-      textFormat: Text.PlainText
-    }
-    Caption {
-      anchors.left: cardName.right
-      anchors.leftMargin: Style.space(8)
-      anchors.right: cardBadge.left
-      anchors.rightMargin: Style.space(8)
-      anchors.baseline: cardName.baseline
-      text: cardTitle.note
-    }
-    Row {
-      id: cardBadge
-      visible: cardTitle.badge !== ""
+  component Switch: ToggleSwitch {
+    foreground: root.fg
+  }
+
+  // An engine at a glance; a click opens its tab.
+  component EngineTile: Rectangle {
+    id: tile
+    property var e: ({})
+    readonly property bool good: !!e.ok && ["active", "running", "rootless", "rootful", "remote"].indexOf(e.state) >= 0
+    readonly property color ink: good ? root.liveColor : root.accentColor
+    readonly property bool picked: root.settingsTab === e.rt
+    implicitHeight: tileBody.implicitHeight + Style.space(18)
+    radius: Style.cornerRadius
+    color: Qt.alpha(tile.ink, tileMouse.containsMouse || tile.picked ? 0.12 : 0.06)
+    border.width: 1
+    border.color: Qt.alpha(tile.picked ? tile.ink : root.fg, tile.picked ? 0.5 : 0.14)
+    clip: true
+    Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 1; height: Style.space(2); color: tile.ink }
+    Column {
+      id: tileBody
+      anchors.left: parent.left
       anchors.right: parent.right
-      anchors.rightMargin: Style.space(8)
-      anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(6)
-      Rectangle { anchors.verticalCenter: parent.verticalCenter; width: Style.space(7); height: width; radius: width / 2; color: cardTitle.badgeColor }
-      Caption { text: cardTitle.badge.toUpperCase(); color: cardTitle.badgeColor; font.bold: true; font.letterSpacing: 1.2 }
+      anchors.top: parent.top
+      anchors.margins: Style.space(9)
+      anchors.topMargin: Style.space(10)
+      spacing: Style.space(2)
+      BodyText { width: parent.width; text: (tile.e.name || "") + (tile.e.ok ? "  " + tile.e.version : ""); font.bold: true }
+      Caption {
+        width: parent.width
+        color: root.fg
+        font.bold: true
+        text: (tile.good ? "󰄬 " : "󰀦 ") + (!tile.e.ok ? "No answer" : tile.e.state === "active" ? "Running"
+          : (tile.e.state || "").charAt(0).toUpperCase() + (tile.e.state || "").slice(1))
+      }
+      Caption { width: parent.width; wrapMode: Text.WordWrap; maximumLineCount: 2; height: implicitHeight / Math.max(1, lineCount) * 2; text: tile.e.ok ? tile.e.summary : tile.e.error || "" }
+    }
+    MouseArea {
+      id: tileMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.settingsTab = tile.e.rt
     }
   }
 
@@ -2660,145 +2680,146 @@ Item {
 
       // ==================== SETTINGS ====================
       Column {
+        id: settingsPage
         visible: root.page === "settings"
         width: parent.width
         spacing: Style.space(10)
+        readonly property var list: root.engines || []
+        readonly property var engine: {
+          for (var i = 0; i < list.length; i++) if (list[i].rt === root.settingsTab) return list[i]
+          return null
+        }
+        readonly property bool general: !engine
 
         PageHeader { title: "Settings" }
 
-        Card {
-          CardTitle { glyph: "󰆧"; title: "Wharf"; note: "bar and notifications" }
-          Toggle {
-            width: parent.width
-            label: "Notifications"
-            description: "When a container crashes, fails its health check, recovers or runs out of memory"
-            checked: root.svc ? root.svc.notify : true
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            titleSize: Style.font.body
-            onClicked: root.svc.setSetting("notify", !root.svc.notify)
-          }
-          Toggle {
-            width: parent.width
-            label: "Count in the bar"
-            description: "The number of running containers next to the icon"
-            checked: root.svc ? root.svc.barCount : true
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            titleSize: Style.font.body
-            onClicked: root.svc.setSetting("barCount", !root.svc.barCount)
-          }
-          Toggle {
-            width: parent.width
-            label: "Load in the bar"
-            description: "A small CPU graph next to the icon. Measures every few seconds while containers run, also with the panel closed."
-            checked: root.svc ? root.svc.barLoad : false
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            titleSize: Style.font.body
-            onClicked: root.svc.setSetting("barLoad", !root.svc.barLoad)
-          }
-        }
-
-        Note {
-          visible: !root.engines
+        // The engines at a glance.
+        Row {
+          id: engineTiles
+          visible: settingsPage.list.length > 0
           width: parent.width
-          text: "Asking the engines…"
+          spacing: Style.space(8)
+          Repeater {
+            model: root.page === "settings" ? settingsPage.list : []
+            EngineTile {
+              required property var modelData
+              e: modelData
+              width: (engineTiles.width - engineTiles.spacing * (settingsPage.list.length - 1)) / Math.max(1, settingsPage.list.length)
+            }
+          }
         }
 
-        // One card per engine found on this machine: what it is set to, and what can be changed.
-        Repeater {
-          model: root.page === "settings" && root.engines ? root.engines : []
-          Card {
-            id: engineCard
-            required property var modelData
-            readonly property var e: modelData
-            readonly property bool good: e.ok && ["active", "running", "rootless", "rootful", "remote"].indexOf(e.state) >= 0
-            tint: e.ok ? root.fg : root.accentColor
+        Chips {
+          options: [{ k: "general", t: "General" }].concat(settingsPage.list.map(function(e) { return { k: e.rt, t: e.name } }))
+          value: settingsPage.general ? "general" : root.settingsTab
+          onPicked: function(k) { root.settingsTab = k }
+        }
+        PanelSeparator { foreground: root.fg }
 
-            CardTitle {
-              glyph: engineCard.e.rt === "docker" ? "󰡨" : "󰏗"
-              title: engineCard.e.name
-              note: engineCard.e.ok ? engineCard.e.version : ""
-              badge: !engineCard.e.ok ? "no answer" : engineCard.e.state === "active" ? "running" : engineCard.e.state
-              badgeColor: engineCard.good ? root.liveColor : root.accentColor
-            }
-            Note { visible: text !== ""; width: parent.width; text: engineCard.e.ok ? engineCard.e.summary : engineCard.e.error || "" }
-            Repeater {
-              model: engineCard.e.warnings || []
-              Note { required property string modelData; width: parent.width; color: root.warnColor; text: modelData }
-            }
+        // ---------- General ----------
+        Column {
+          visible: settingsPage.general
+          width: parent.width
+          spacing: Style.space(10)
 
-            Repeater {
-              model: engineCard.e.switches || []
-              Toggle {
-                required property var modelData
-                width: parent.width
-                label: modelData.label
-                description: modelData.description + (modelData.root ? " · asks for your password" : "")
-                checked: modelData.on
-                foreground: root.fg
-                fontFamily: root.fontFamily
-                titleSize: Style.font.body
-                onClicked: root.setEngine(engineCard.e.rt, modelData)
-              }
-            }
+          SettingsHeading { text: "Bar" }
+          SettingRow {
+            label: "Count"
+            hint: "The number of running containers next to the icon"
+            Switch { checked: root.svc ? root.svc.barCount : true; onToggled: root.svc.setSetting("barCount", !root.svc.barCount) }
+          }
+          SettingRow {
+            label: "Load graph"
+            hint: "A small CPU graph next to the icon. Measures every few seconds while containers run, also with the panel closed."
+            Switch { checked: root.svc ? root.svc.barLoad : false; onToggled: root.svc.setSetting("barLoad", !root.svc.barLoad) }
+          }
 
-            Column {
-              visible: (engineCard.e.contexts || []).length > 1
-              width: parent.width
-              spacing: Style.space(4)
-              Caption { text: "Talks to" }
-              Flow {
-                width: parent.width
-                spacing: Style.space(4)
-                Repeater {
-                  model: engineCard.e.contexts || []
-                  Btn {
-                    required property var modelData
-                    text: modelData.name
-                    selected: modelData.current
-                    tooltipText: modelData.endpoint
-                    onClicked: if (!modelData.current) root.useContext(modelData.name)
-                  }
-                }
-              }
-            }
+          PanelSeparator { foreground: root.fg }
+          SettingsHeading { text: "Alerts" }
+          SettingRow {
+            label: "Notifications"
+            hint: "When a container crashes, fails its health check, recovers or runs out of memory"
+            Switch { checked: root.svc ? root.svc.notify : true; onToggled: root.svc.setSetting("notify", !root.svc.notify) }
+          }
 
-            Column {
-              visible: (engineCard.e.facts || []).length > 0
-              width: parent.width
-              topPadding: Style.space(2)
-              spacing: Style.space(2)
-              Repeater {
-                model: engineCard.e.facts || []
-                Fact { required property var modelData; label: modelData.k; value: modelData.v }
-              }
-            }
+          PanelSeparator { foreground: root.fg }
+          SettingsHeading { text: "Keys" }
+          Note {
+            width: parent.width
+            text: "↑ ↓ move · ← → fold a project · Enter opens · M or right click for actions · / filters · Esc goes back"
+          }
+          Note { visible: !root.engines; width: parent.width; text: "Asking the engines…" }
+        }
 
-            Flow {
-              visible: (engineCard.e.actions || []).length > 0
-              width: parent.width
-              topPadding: Style.space(2)
+        // ---------- One engine ----------
+        Column {
+          id: enginePane
+          readonly property var e: settingsPage.engine || ({})
+          readonly property bool needsRoot: (e.switches || []).some(function(x) { return x.root })
+          visible: !settingsPage.general
+          width: parent.width
+          spacing: Style.space(10)
+
+          Note { visible: !enginePane.e.ok && !!enginePane.e.error; width: parent.width; color: root.accentColor; text: enginePane.e.error || "" }
+          Repeater {
+            model: enginePane.e.warnings || []
+            Note { required property string modelData; width: parent.width; color: root.warnColor; text: modelData }
+          }
+
+          SettingsHeading { visible: (enginePane.e.switches || []).length > 0; text: "Engine" }
+          Repeater {
+            model: enginePane.e.switches || []
+            SettingRow {
+              required property var modelData
+              label: modelData.label
+              hint: modelData.description
+              Switch { checked: modelData.on; onToggled: root.setEngine(enginePane.e.rt, modelData) }
+            }
+          }
+          SettingRow {
+            visible: (enginePane.e.contexts || []).length > 1
+            label: "Talks to"
+            hint: "The Docker context: which engine the commands go to"
+            Chips {
+              options: (enginePane.e.contexts || []).map(function(c) { return { k: c.name, t: c.name } })
+              value: { var cs = enginePane.e.contexts || []; for (var i = 0; i < cs.length; i++) if (cs[i].current) return cs[i].name; return "" }
+              onPicked: function(k) { if (k !== value) root.useContext(k) }
+            }
+          }
+          SettingRow {
+            visible: (enginePane.e.actions || []).length > 0
+            label: "Maintenance"
+            hint: "Restarting asks first, and tells you what stops"
+            Row {
               spacing: Style.space(6)
               Repeater {
-                model: engineCard.e.actions || []
+                model: enginePane.e.actions || []
                 Btn {
                   required property var modelData
-                  readonly property string key: "engine:" + engineCard.e.rt + ":" + modelData.key
-                  text: root.confirm === key ? "Sure?" : modelData.label
+                  readonly property string key: "engine:" + enginePane.e.rt + ":" + modelData.key
+                  text: root.confirm === key ? "Sure?" : modelData.label.replace(" engine", "")
                   active: root.confirm === key
-                  onClicked: root.engineDo(engineCard.e.rt, modelData)
+                  onClicked: root.engineDo(enginePane.e.rt, modelData)
                 }
               }
             }
           }
-        }
+          Note {
+            visible: enginePane.needsRoot
+            width: parent.width
+            text: "󰌾  These change the system, so they open a terminal where sudo asks for your password."
+          }
 
-        Head { width: parent.width; text: "KEYS" }
-        Note {
-          width: parent.width
-          text: "↑ ↓ move · ← → fold a project · Enter opens · M or right click for actions · / filters · Esc goes back"
+          PanelSeparator { visible: (enginePane.e.facts || []).length > 0; foreground: root.fg }
+          SettingsHeading { visible: (enginePane.e.facts || []).length > 0; text: "Details" }
+          Column {
+            width: parent.width
+            spacing: Style.space(3)
+            Repeater {
+              model: enginePane.e.facts || []
+              Fact { required property var modelData; label: modelData.k; value: modelData.v }
+            }
+          }
         }
       }
 
