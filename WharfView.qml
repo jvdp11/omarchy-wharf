@@ -1422,6 +1422,74 @@ Item {
         }
       }
 
+      // ---------- In progress: a build, a pull or a compose run, also from a terminal ----------
+      Column {
+        visible: root.page === "main" && root.svc && root.svc.jobs.length > 0 && root.filterText === ""
+        width: parent.width
+        spacing: Style.space(2)
+
+        Head { width: parent.width; text: "IN PROGRESS" }
+        Repeater {
+          model: root.page === "main" && root.svc ? root.svc.jobs : []
+          CursorSurface {
+            id: jobRow
+            required property var modelData
+            readonly property var j: modelData
+            readonly property bool known: j.project && !!root.svc.groups.some(function(g) { return g.key === jobRow.j.key })
+            width: parent.width
+            foreground: root.fg
+            hasCursor: jobHover.hovered && known
+            implicitHeight: jobText.implicitHeight + Style.space(10)
+            HoverHandler { id: jobHover }
+            MouseArea {
+              anchors.fill: parent
+              enabled: jobRow.known
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.showProject(jobRow.j.key)
+            }
+            Glyph {
+              id: jobGlyph
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(6)
+              anchors.verticalCenter: parent.verticalCenter
+              text: "󰑓"
+              color: root.warnColor
+              font.pixelSize: Style.font.body
+              RotationAnimation on rotation {
+                running: root.opened && jobRow.visible && Style.duration(100) > 0
+                from: 0; to: 360; duration: 1400; loops: Animation.Infinite
+              }
+            }
+            Column {
+              id: jobText
+              anchors.left: jobGlyph.right
+              anchors.leftMargin: Style.space(10)
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(3)
+              Row {
+                width: parent.width
+                spacing: Style.space(8)
+                BodyText { id: jobName; text: jobRow.j.name; font.bold: true; width: Math.min(implicitWidth, parent.width * 0.5); elide: Text.ElideMiddle }
+                Caption {
+                  anchors.baseline: jobName.baseline
+                  width: parent.width - jobName.width - parent.spacing
+                  text: jobRow.j.phase + (jobRow.j.total > 0 ? " · step " + jobRow.j.done + " of " + jobRow.j.total : "")
+                    + " · " + root.svc.span(jobRow.j.since)
+                }
+              }
+              Meter {
+                visible: jobRow.j.total > 0
+                width: parent.width
+                value: jobRow.j.total > 0 ? jobRow.j.done / jobRow.j.total : 0
+                tint: root.warnColor
+              }
+            }
+          }
+        }
+      }
+
       // ---------- Find and choose what to see ----------
       Item {
         visible: root.page === "main" && root.counts.total > 0

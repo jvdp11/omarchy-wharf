@@ -36,6 +36,7 @@ Item {
   property var counts: ({ total: 0, running: 0, paused: 0, restarting: 0, unhealthy: 0, starting: 0, stopped: 0 })
   property var events: []              // newest first: {rt, id, name, kind, exit, t}
   property var shelf: []               // compose projects seen before, without containers now: {key, rt, name, workdir, files}
+  property var jobs: []                // work in progress, here or in a terminal: {key, rt, name, project, phase, done, total, since}
   property var busyProjects: ({})      // group key -> the compose verb that runs
   property real cpu: 0                 // percent of one core, all containers
   property real mem: 0
@@ -240,6 +241,7 @@ Item {
     counts = d.counts || counts
     events = d.events || []
     shelf = d.shelf || []
+    jobs = d.jobs || []
     cpu = d.cpu || 0
     mem = d.mem || 0
     cpuHist = d.cpuHist || []

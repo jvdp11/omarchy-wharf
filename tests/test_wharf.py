@@ -288,6 +288,52 @@ class Actions(unittest.TestCase):
 
 
 
+
+class Jobs(unittest.TestCase):
+    def proc(self, *argv, cwd="/home/me/Work/shop", started=1000.0):
+        return {"pid": 1, "argv": list(argv), "cwd": cwd, "started": started}
+
+    def row(self, state="running", health="", project="shop"):
+        return {"rt": "docker", "project": project, "workdir": "/home/me/Work/shop", "state": state, "health": health}
+
+    def jobs(self, procs, rows=(), builds=None, now=1100.0):
+        return wharf.find_jobs(procs, list(rows), {}, lambda key: builds, now)
+
+    def test_what_a_process_is_doing(self):
+        job = wharf.parse_job(self.proc("docker", "compose", "--env-file", ".env.x", "up", "--build"))
+        self.assertEqual((job["kind"], job["verb"], job["build"]), ("compose", "up", True))
+        job = wharf.parse_job(self.proc("/usr/lib/docker/cli-plugins/docker-compose", "compose", "-p", "web", "-f", "infra/c.yml", "pull"))
+        self.assertEqual((job["verb"], job["name"], job["folder"]), ("pull", "web", "/home/me/Work/shop/infra"))
+        self.assertEqual(wharf.parse_job(self.proc("docker", "buildx", "build", "-t", "api:dev", "."))["name"], "api:dev")
+        self.assertEqual(wharf.parse_job(self.proc("podman", "pull", "alpine:3"))["name"], "alpine:3")
+        for quiet in (("docker", "events", "--filter", "type=container"), ("docker", "stats", "--no-stream"),
+                      ("docker", "compose", "logs", "-f"), ("docker", "compose", "-p", "; rm", "ps"), ("docker",)):
+            self.assertIsNone(wharf.parse_job(self.proc(*quiet)), quiet)
+        self.assertEqual(wharf.parse_job(self.proc("docker", "compose", "-p", "$(x)", "up"))["name"], "")
+
+    def test_build_shows_its_steps(self):
+        up = self.proc("docker", "compose", "up", "--build")
+        got = self.jobs([up, up], builds={"count": 2, "done": 7, "total": 20})
+        self.assertEqual(len(got), 1)                                   # the CLI and its plugin are one job
+        self.assertEqual((got[0]["key"], got[0]["phase"], got[0]["done"], got[0]["total"]), ("docker:shop", "building", 7, 20))
+
+    def test_attached_up_is_not_work(self):
+        up = self.proc("docker", "compose", "up")
+        none = {"count": 0, "done": 0, "total": 0}
+        self.assertEqual(self.jobs([up], [self.row()], none), [])                       # everything runs: just attached
+        self.assertEqual(self.jobs([up], [self.row("created")], none)[0]["phase"], "starting")
+        self.assertEqual(self.jobs([up], [self.row(health="starting")], none)[0]["phase"], "starting")
+        self.assertEqual(self.jobs([up], [], none)[0]["phase"], "starting")              # nothing exists yet
+        self.assertEqual(self.jobs([up], [self.row()], none, now=1005.0)[0]["phase"], "starting")   # only just began
+        self.assertEqual(self.jobs([up], [self.row()], None), [])                        # no build answer: same rule
+
+    def test_names_come_from_known_projects(self):
+        pull = self.proc("docker", "compose", "pull", cwd="/home/me/Work/shop")
+        rows = [dict(self.row(), project="webshop")]
+        self.assertEqual(self.jobs([pull], rows)[0]["name"], "webshop")
+        self.assertEqual(self.jobs([self.proc("docker", "compose", "pull", cwd="/srv/My App!")])[0]["name"], "myapp")
+
+
 def _load(name):
     path = str(Path(__file__).resolve().parent.parent / "bin" / name)
     loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)

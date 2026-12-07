@@ -49,6 +49,7 @@ import random
 import re
 import shutil
 import stat
+import signal
 import subprocess
 import sys
 import threading
@@ -94,6 +95,16 @@ def run(cmd: list[str], timeout: float = TIMEOUT) -> tuple[int, str, str]:
         return 127, "", str(e)
     return (p.returncode, p.stdout[:MAX_OUT].decode("utf-8", "replace"),
             p.stderr[:65536].decode("utf-8", "replace"))
+
+
+def die_with_parent():
+    """In a child, before exec: end it when this process goes, however that happens.
+    An event stream that never prints would otherwise outlive the panel."""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)      # PR_SET_PDEATHSIG
+    except Exception:
+        pass
 
 
 def text(value, limit: int = MAX_TEXT) -> str:
@@ -455,6 +466,7 @@ class State:
         self.stats_slow = False
         self.shelf = load_shelf()
         self.stats_t = 0.0
+        self.jobs: list[dict] = []           # builds, pulls and compose runs in flight
 
     # -- events --
 
@@ -502,7 +514,8 @@ class State:
             try:
                 p = subprocess.Popen([rt.bin, "events", "--filter", "type=container", "--format", fmt],
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     stdin=subprocess.DEVNULL, text=True, errors="replace")
+                                     stdin=subprocess.DEVNULL, text=True, errors="replace",
+                                     preexec_fn=die_with_parent)
             except OSError:
                 time.sleep(10)
                 continue
@@ -519,21 +532,43 @@ class State:
     # -- stats --
 
     def watch_stats(self):
+        """While a panel is open: sample the load, and look for work in progress."""
         while True:
             with self.lock:
-                wanted = self.stats_on and any(c["state"] == "running" for c in self.containers)
-            if not wanted:
+                on = self.stats_on
+                running = on and any(c["state"] == "running" for c in self.containers)
+            if not on:
                 self.stats_wake.wait(timeout=60)
                 self.stats_wake.clear()
                 continue
-            fresh: dict[str, dict] = {}
-            for rt in self.runtimes:
-                if rt.ok and any(c["rt"] == rt.key and c["state"] == "running" for c in self.containers):
-                    fresh.update(rt.stats())
-            self.take_stats(fresh)
-            self.wake.set()
-            self.stats_wake.wait(timeout=6.0 if self.stats_slow else 1.0)
+            if running:
+                fresh: dict[str, dict] = {}
+                for rt in self.runtimes:
+                    if rt.ok and any(c["rt"] == rt.key and c["state"] == "running" for c in self.containers):
+                        fresh.update(rt.stats())
+                self.take_stats(fresh)
+            changed = self.look_for_jobs()
+            if running or changed:
+                self.wake.set()
+            self.stats_wake.wait(timeout=6.0 if self.stats_slow else 1.0 if running else 2.0)
             self.stats_wake.clear()
+
+    def look_for_jobs(self) -> bool:
+        with self.lock:
+            rows, shelf = list(self.containers), dict(self.shelf)
+        asked: dict[str, dict | None] = {}
+
+        def builds_of(key: str):
+            if key not in asked:
+                rt = next((r for r in self.runtimes if r.key == key and r.ok), None)
+                asked[key] = running_builds(rt) if rt and key == "docker" else None
+            return asked[key]
+
+        jobs = find_jobs(scan_procs(), rows, shelf, builds_of, time.time())
+        with self.lock:
+            changed = jobs != self.jobs
+            self.jobs = jobs
+        return changed
 
     def take_stats(self, fresh: dict[str, dict]):
         with self.lock:
@@ -607,7 +642,7 @@ class State:
             shelf.sort(key=lambda p: -p["seen"])
             return build_snapshot(self.runtimes_info(), rows, list(self.events),
                                   list(self.total_cpu) if live else [], list(self.total_mem) if live else [],
-                                  shelf[:12])
+                                  shelf[:12], list(self.jobs) if self.stats_on else [])
 
     def runtimes_info(self) -> list[dict]:
         return [{"key": r.key, "name": r.name, "ok": r.ok, "version": r.version, "error": r.error}
@@ -619,7 +654,8 @@ def group_key(c: dict) -> tuple:
 
 
 def build_snapshot(runtimes: list[dict], rows: list[dict], events: list[dict],
-                   total_cpu: list, total_mem: list, shelf: list | None = None) -> dict:
+                   total_cpu: list, total_mem: list, shelf: list | None = None,
+                   jobs: list | None = None) -> dict:
     groups: dict[tuple, dict] = {}
     for c in rows:
         g = groups.setdefault(group_key(c), {
@@ -662,6 +698,7 @@ def build_snapshot(runtimes: list[dict], rows: list[dict], events: list[dict],
         "cpuHist": total_cpu, "memHist": total_mem,
         "events": events,
         "shelf": shelf or [],
+        "jobs": jobs or [],
     }
 
 
@@ -734,6 +771,148 @@ def once(runtimes: list[Runtime]) -> dict:
     return state.snapshot()
 
 
+# ---- work in progress: a compose up, a build or a pull someone started in a terminal ----
+
+CLI_NAMES = {"docker": "docker", "docker-compose": "docker", "podman": "podman", "podman-compose": "podman",
+             "nerdctl": "nerdctl"}
+COMPOSE_VERBS = {"up": "starting", "build": "building", "pull": "pulling", "down": "stopping",
+                 "create": "starting", "start": "starting", "restart": "restarting", "stop": "stopping"}
+VALUE_OPTS = {"-f", "--file", "-p", "--project-name", "--env-file", "--profile", "--project-directory", "--ansi",
+              "--progress", "--parallel", "-c", "--context", "-H", "--host", "--config", "-l", "--log-level"}
+MAX_JOBS = 8
+
+
+def scan_procs() -> list[dict]:
+    """This user's container CLI processes: [{pid, argv, cwd, started}]."""
+    found, uid = [], os.getuid()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return found
+    for pid in pids:
+        base = "/proc/" + pid
+        try:
+            st = os.stat(base)
+            if st.st_uid != uid:
+                continue
+            with open(base + "/cmdline", "rb") as f:
+                raw = f.read(8192)
+            argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+            if not argv or os.path.basename(argv[0]) not in CLI_NAMES:
+                continue
+            found.append({"pid": int(pid), "argv": argv, "cwd": os.readlink(base + "/cwd"), "started": st.st_mtime})
+        except OSError:
+            continue
+    return found
+
+
+def compose_name(folder: str) -> str:
+    """The project name compose makes of a folder."""
+    name = re.sub(r"[^a-z0-9_-]", "", os.path.basename(folder.rstrip("/")).lower())
+    return name.lstrip("_-")
+
+
+def parse_job(proc: dict) -> dict | None:
+    """What a CLI process is doing, or None when it is nothing to show."""
+    argv = proc["argv"]
+    base = os.path.basename(argv[0])
+    rt, args = CLI_NAMES[base], argv[1:]
+    opts: dict[str, str] = {}
+    words: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("-") and not words[1:]:          # options before the verb
+            if "=" in a:
+                opts.setdefault(a.split("=", 1)[0], a.split("=", 1)[1])
+            elif a in VALUE_OPTS and i + 1 < len(args):
+                opts.setdefault(a, args[i + 1])
+                i += 1
+        elif not a.startswith("-"):
+            words.append(a)
+        i += 1
+        if len(words) >= 3:
+            break
+    compose = base.endswith("-compose")
+    if words[:1] == ["compose"]:
+        compose, words = True, words[1:]
+    if compose:
+        verb = words[0] if words else ""
+        if verb not in COMPOSE_VERBS:
+            return None
+        folder = opts.get("--project-directory") or ""
+        if not folder and (opts.get("-f") or opts.get("--file")):
+            folder = os.path.dirname(os.path.join(proc["cwd"], opts.get("-f") or opts.get("--file")))
+        folder = os.path.normpath(os.path.join(proc["cwd"], folder)) if folder else proc["cwd"]
+        name = opts.get("-p") or opts.get("--project-name") or ""
+        return {"rt": rt, "kind": "compose", "verb": verb, "name": name if NAME_RE.match(name) else "",
+                "folder": folder, "started": proc["started"], "build": "--build" in argv}
+    if words[:2] == ["buildx", "build"] or words[:2] == ["image", "build"] or words[:1] == ["build"]:
+        tag = ""
+        for flag in ("-t", "--tag"):
+            if flag in argv[:-1]:
+                tag = argv[argv.index(flag) + 1]
+        return {"rt": rt, "kind": "build", "verb": "build", "name": text(tag or compose_name(proc["cwd"]) or "image", 60),
+                "folder": proc["cwd"], "started": proc["started"], "build": True}
+    if words[:1] == ["pull"] and len(words) > 1 or words[:2] == ["image", "pull"] and len(words) > 2:
+        return {"rt": rt, "kind": "pull", "verb": "pull", "name": text(words[-1], 60),
+                "folder": proc["cwd"], "started": proc["started"], "build": False}
+    return None
+
+
+def running_builds(rt: "Runtime") -> dict | None:
+    """Docker's builds in flight: how many, and how far along. None when it cannot say."""
+    rc, out, _ = run([rt.bin, "buildx", "history", "ls", "--filter", "status=running", "--format", "json"], timeout=5)
+    if rc != 0:
+        return None
+    count = done = total = 0
+    for line in out.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and str(d.get("status", "")).lower() == "running":
+            count += 1
+            done += int(d.get("completed_steps") or 0)
+            total += int(d.get("total_steps") or 0)
+    return {"count": count, "done": done, "total": total}
+
+
+def find_jobs(procs: list[dict], rows: list[dict], shelf: dict, builds_of, now: float) -> list[dict]:
+    """What is being built, pulled or brought up right now, outside this panel or in it.
+
+    `builds_of(rt key)` answers running_builds(); it is only asked when something might be building.
+    """
+    by_folder = {(c["rt"], c["workdir"]): c["project"] for c in rows if c["project"] and c["workdir"]}
+    for key, p in shelf.items():
+        by_folder.setdefault((p["rt"], p["workdir"]), p["name"])
+    jobs: dict[str, dict] = {}
+    for proc in procs:
+        job = parse_job(proc)
+        if not job:
+            continue
+        name = job["name"] or by_folder.get((job["rt"], job["folder"])) or compose_name(job["folder"]) or "compose"
+        phase, done, total = COMPOSE_VERBS.get(job["verb"], "building" if job["verb"] == "build" else "pulling"), 0, 0
+        if job["kind"] == "compose" and job["verb"] in ("up", "build") or job["kind"] == "build":
+            builds = builds_of(job["rt"])
+            if builds and builds["count"] > 0:
+                phase, done, total = "building", builds["done"], builds["total"]
+            elif job["verb"] == "up":
+                mine = [c for c in rows if c["rt"] == job["rt"] and c["project"] == name]
+                coming = [c for c in mine if c["state"] == "created" or c["health"] == "starting"]
+                # An attached `up` stays for as long as its containers run: that is not work in progress.
+                if mine and not coming and now - job["started"] > 10:
+                    continue
+                phase = "starting"
+        key = job["rt"] + ":" + name if job["kind"] == "compose" else job["rt"] + ":" + job["kind"] + ":" + name
+        old = jobs.get(key)
+        if not old or job["started"] < old["since"]:
+            jobs[key] = {"key": key, "rt": job["rt"], "name": name, "project": job["kind"] == "compose",
+                         "phase": phase, "done": done, "total": total, "since": job["started"],
+                         "folder": text(job["folder"], 200)}
+    return sorted(jobs.values(), key=lambda j: j["since"])[:MAX_JOBS]
+
+
 # ---- demo ------------------------------------------------------------------------
 
 def demo_rows(tick: int, hist: dict) -> list[dict]:
@@ -797,7 +976,9 @@ def demo(watching: bool):
                   {"rt": "docker", "id": "02" * 32, "name": "shop-api-1", "kind": "started", "exit": 0, "t": now - 7300}]
         snap = build_snapshot(runtimes, rows, events, list(totals_cpu), list(totals_mem),
                               [{"key": "docker:notes", "rt": "docker", "name": "notes", "workdir": "/home/me/Work/notes",
-                                "files": ["/home/me/Work/notes/compose.yaml"], "seen": now - 86400 * 4}])
+                                "files": ["/home/me/Work/notes/compose.yaml"], "seen": now - 86400 * 4}],
+                              [{"key": "docker:atlas", "rt": "docker", "name": "atlas", "project": True, "phase": "building",
+                                "done": 12 + tick % 8, "total": 34, "since": now - 95, "folder": "/home/me/Work/atlas"}])
         for g in snap["groups"]:
             g["compose"] = not g["standalone"]
         emit(snap)

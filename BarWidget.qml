@@ -125,7 +125,6 @@ Panel {
         boundsBehavior: Flickable.StopAtBounds
         flickableDirection: Flickable.VerticalFlick
         interactive: contentHeight > height
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
         WharfView {
           id: view
@@ -142,6 +141,25 @@ Panel {
           onFocusBack: keyCatcher.forceActiveFocus()
           onScrollTop: panelFlick.contentY = 0
         }
+      }
+
+      // Where you are in a long panel: a thin line in the margin, only while it moves.
+      Rectangle {
+        id: scrollMark
+        readonly property real room: panelFlick.height
+        readonly property real share: panelFlick.contentHeight > 0 ? Math.min(1, room / panelFlick.contentHeight) : 1
+        visible: share < 1
+        anchors.left: panelFlick.right
+        anchors.leftMargin: Style.space(6)
+        width: Style.space(3)
+        radius: width / 2
+        height: Math.max(Style.space(24), room * share)
+        y: panelFlick.y + (room - height) * (panelFlick.contentHeight > room ? panelFlick.contentY / (panelFlick.contentHeight - room) : 0)
+        color: root.bar ? root.bar.foreground : Commons.Color.foreground
+        opacity: panelFlick.moving || scrollFade.running ? 0.35 : 0
+        Behavior on opacity { NumberAnimation { duration: Style.duration(300) } }
+        Timer { id: scrollFade; interval: 900 }
+        Connections { target: panelFlick; function onContentYChanged() { scrollFade.restart() } }
       }
     }
   }
