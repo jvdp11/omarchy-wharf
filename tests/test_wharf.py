@@ -234,7 +234,7 @@ class Recovery(unittest.TestCase):
 
 class Demo(unittest.TestCase):
     def test_every_page_has_an_answer(self):
-        for name in ("logs", "details", "top", "df", "inventory", "stop"):
+        for name in ("logs", "details", "top", "df", "inventory", "stop", "engine"):
             self.assertTrue(wharf.demo_action([name, "docker", ID])["ok"], name)
 
 
@@ -260,6 +260,13 @@ class Actions(unittest.TestCase):
         self.refused("details", "docker", "--format={{.}}")
         self.refused("top", "docker", ID, "extra")
         self.refused("compose", "docker", "exec", "shop")       # only up, down, pull, build, logs
+        self.refused("engine", "docker")
+        self.refused("engine-set", "docker", "boot", "maybe")
+        self.refused("engine-set", "docker", "socket", "on")     # Podman's switch, not Docker's
+        self.refused("engine-set", "docker", "--now", "on")
+        self.refused("engine-do", "docker", "stop")
+        self.refused("engine-do", "podman", "restart")
+        self.refused("engine-context", "docker", "--help")
         self.refused("compose", "docker", "up", "-f/etc/passwd")
         self.refused("compose", "docker", "up", "shop", "-f", "/tmp/evil.yaml")
         self.refused("forget", "docker", "../x")
@@ -278,6 +285,84 @@ class Actions(unittest.TestCase):
         self.assertIn("not running", wharf.short_error("Cannot connect to the Docker daemon", "Docker"))
         self.assertIn("No access", wharf.short_error("permission denied while trying to connect", "Docker"))
 
+
+
+
+def _load(name):
+    path = str(Path(__file__).resolve().parent.parent / "bin" / name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+engine = _load("wharf-engine")
+
+
+class Engine(unittest.TestCase):
+    def test_log_limit_switch(self):
+        self.assertFalse(wharf.log_limit("json-file", {})["on"])
+        on = wharf.log_limit("json-file", {"log-opts": {"max-size": "10m", "max-file": "5"}})
+        self.assertTrue(on["on"])
+        self.assertIn("5 × 10m", on["text"])
+        self.assertTrue(wharf.log_limit("local", {})["fixed"])       # rotates by itself: nothing to switch
+        self.assertIsNone(wharf.log_limit("journald", {}))
+        self.assertFalse(wharf.log_limit("json-file", {"log-opts": "nonsense"})["on"])
+
+    def test_daemon_json_reading(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "daemon.json"
+            self.assertEqual(wharf.read_daemon_json(f), ({}, True))          # no file: defaults
+            f.write_text("{ not json")
+            self.assertEqual(wharf.read_daemon_json(f), ({}, False))
+            f.write_text("[1]")
+            self.assertEqual(wharf.read_daemon_json(f), ({}, False))
+            f.write_text('{"bip": "10.0.0.1/24"}')
+            self.assertEqual(wharf.read_daemon_json(f), ({"bip": "10.0.0.1/24"}, True))
+
+    def test_root_helper_command(self):
+        cmd = wharf.root_helper("live-restore", "on")
+        self.assertEqual(cmd[0], "sudo")
+        self.assertEqual(cmd[2:], ["-I", str(wharf.ENGINE_HELPER), "live-restore", "on"])
+        self.assertTrue(wharf.ENGINE_HELPER.exists())
+
+    def test_switches_keep_the_rest(self):
+        old = {"dns": ["1.1.1.1"], "log-opts": {"labels": "x"}}
+        new = engine.changed(old, "log-limit", True)
+        self.assertEqual(new["log-opts"], {"labels": "x", "max-size": "10m", "max-file": "5"})
+        self.assertEqual(new["dns"], ["1.1.1.1"])
+        self.assertEqual(old["log-opts"], {"labels": "x"})                    # the original is untouched
+        self.assertEqual(engine.changed(new, "log-limit", False), old)
+        self.assertEqual(engine.changed({"log-opts": {"max-size": "1m"}}, "log-limit", False), {})
+        self.assertEqual(engine.changed({}, "live-restore", True), {"live-restore": True})
+        self.assertEqual(engine.changed({"live-restore": True, "bip": "x"}, "live-restore", False), {"bip": "x"})
+        with self.assertRaises(engine.Stop):
+            engine.changed({}, "userns-remap", True)
+
+    def test_install_checks_first_and_keeps_a_backup(self):
+        import contextlib, io, tempfile
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            config, backup = Path(d) / "daemon.json", Path(d) / "daemon.json.wharf-bak"
+            config.write_text('{"old": true}\n')
+            with self.assertRaises(engine.Stop):
+                engine.install("{ nope", config, backup, check=lambda p: "")
+            with self.assertRaises(engine.Stop):
+                engine.install("[]", config, backup, check=lambda p: "")
+            with self.assertRaises(engine.Stop):                              # dockerd says no
+                engine.install('{"new": 1}', config, backup, check=lambda p: "unknown key new")
+            self.assertEqual(config.read_text(), '{"old": true}\n')
+            self.assertEqual(sorted(x.name for x in Path(d).iterdir()), ["daemon.json"])
+            engine.install('{"new": 1}', config, backup, check=lambda p: "")
+            self.assertEqual(json.loads(config.read_text()), {"new": 1})
+            self.assertEqual(json.loads(backup.read_text()), {"old": True})
+
+    def test_helper_refuses_without_root_and_odd_arguments(self):
+        import contextlib, io, os
+        with contextlib.redirect_stdout(io.StringIO()):
+            if os.geteuid() != 0:
+                self.assertEqual(engine.main(["restart"]), 2)
+            self.assertEqual(engine.main(["--help"]), 0)
 
 if __name__ == "__main__":
     unittest.main()

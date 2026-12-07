@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""The few Docker engine settings Wharf can change (jvdp.wharf). Runs as root,
+in a terminal, started by the Settings page through sudo:
+
+    wharf-engine boot on|off           start Docker with the computer, or on first use
+    wharf-engine live-restore on|off   containers keep running while the engine restarts
+    wharf-engine log-limit on|off      cap each container's log at 5 files of 10 MB
+    wharf-engine restart               restart the engine
+    wharf-engine edit [editor]         edit daemon.json, checked before it is put in place
+
+daemon.json is only replaced after `dockerd --validate` accepts the new one, and
+the old one is kept next to it as daemon.json.wharf-bak. Nothing restarts
+without asking first.
+"""
+
+import json
+import os
+import pwd
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CONFIG = Path("/etc/docker/daemon.json")
+BACKUP = CONFIG.with_name("daemon.json.wharf-bak")
+LOG_SIZE, LOG_FILES = "10m", "5"
+EDITORS = ("nvim", "vim", "nano", "vi")
+
+
+class Stop(Exception):
+    pass
+
+
+def say(line: str = ""):
+    print(line, flush=True)
+
+
+def ask(question: str, default: bool = False) -> bool:
+    try:
+        answer = input(question + (" [Y/n] " if default else " [y/N] ")).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        say()
+        return False
+    return default if answer == "" else answer in ("y", "yes")
+
+
+def call(cmd: list[str]) -> int:
+    say("  $ " + " ".join(cmd))
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
+    except OSError as e:
+        say("  " + str(e))
+        return 127
+
+
+def load(path: Path = CONFIG) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise Stop(f"{path} cannot be read as JSON ({e}). Fix it first with Edit daemon.json.")
+    if not isinstance(data, dict):
+        raise Stop(f"{path} is not a JSON object. Fix it first with Edit daemon.json.")
+    return data
+
+
+def changed(data: dict, key: str, on: bool) -> dict:
+    """The settings with one switch flipped; everything else stays as it is."""
+    new = json.loads(json.dumps(data))
+    if key == "live-restore":
+        if on:
+            new["live-restore"] = True
+        else:
+            new.pop("live-restore", None)
+    elif key == "log-limit":
+        opts = new.get("log-opts") if isinstance(new.get("log-opts"), dict) else {}
+        if on:
+            opts.update({"max-size": LOG_SIZE, "max-file": LOG_FILES})
+        else:
+            opts.pop("max-size", None)
+            opts.pop("max-file", None)
+        if opts:
+            new["log-opts"] = opts
+        else:
+            new.pop("log-opts", None)
+    else:
+        raise Stop("unknown setting " + key)
+    return new
+
+
+def validate(path: Path) -> str:
+    """Empty when dockerd accepts the file, else what it said."""
+    dockerd = shutil.which("dockerd")
+    if not dockerd:
+        return ""
+    try:
+        p = subprocess.run([dockerd, "--validate", "--config-file", str(path)],
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    return "" if p.returncode == 0 else (p.stderr or p.stdout).decode("utf-8", "replace").strip()[-600:]
+
+
+def install(content: str, config: Path = CONFIG, backup: Path = BACKUP, check=validate):
+    """Put new settings in place: checked first, the old ones kept as a backup."""
+    try:
+        if not isinstance(json.loads(content), dict):
+            raise ValueError("not a JSON object")
+    except ValueError as e:
+        raise Stop("That is not valid JSON: " + str(e))
+    config.parent.mkdir(parents=True, exist_ok=True)
+    fresh = config.with_name(config.name + ".wharf-new")
+    try:
+        fresh.write_text(content if content.endswith("\n") else content + "\n")
+        os.chmod(fresh, 0o644)
+        problem = check(fresh)
+        if problem:
+            raise Stop("Docker does not accept these settings:\n  " + problem.replace("\n", "\n  "))
+        if config.exists():
+            shutil.copy2(config, backup)
+            say(f"  kept the old settings as {backup}")
+        os.replace(fresh, config)
+    finally:
+        if fresh.exists():
+            fresh.unlink()
+    say(f"  wrote {config}")
+
+
+def running() -> int:
+    try:
+        p = subprocess.run(["docker", "ps", "-q"], capture_output=True, stdin=subprocess.DEVNULL, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    return len(p.stdout.split()) if p.returncode == 0 else 0
+
+
+def restart(question: str = "Restart Docker now?") -> bool:
+    n = running()
+    keeps = False
+    try:
+        keeps = load().get("live-restore") is True
+    except Stop:
+        pass
+    if n and keeps:
+        say(f"{n} containers are running. Live restore is on, so they keep running.")
+    elif n:
+        say(f"{n} containers are running. They stop; the ones with a restart policy come back by themselves.")
+    if not ask(question):
+        say("Not restarted.")
+        return False
+    return call(["systemctl", "restart", "docker.service"]) == 0
+
+
+def set_switch(key: str, on: bool) -> int:
+    if key == "boot":
+        if on:
+            say("Docker will start with the computer.")
+            return call(["systemctl", "enable", "docker.service"])
+        say("Docker will start the first time something asks for it.")
+        return call(["systemctl", "disable", "docker.service"]) or call(["systemctl", "enable", "docker.socket"])
+    old = load()
+    new = changed(old, key, on)
+    if new == old:
+        say("Already set.")
+        return 0
+    if key == "live-restore":
+        say("Live restore " + ("on: containers keep running while Docker restarts or updates." if on
+                               else "off: restarting Docker stops every container."))
+        install(json.dumps(new, indent=4))
+        return call(["systemctl", "reload", "docker.service"])      # live-restore is taken on reload
+    say(f"Log limit on: each container keeps at most {LOG_FILES} files of {LOG_SIZE}." if on
+        else "Log limit off: a container's log grows without limit.")
+    install(json.dumps(new, indent=4))
+    say("This counts for containers created after Docker restarts; existing ones keep what they had.")
+    restart()
+    return 0
+
+
+def pick_editor(wanted: str) -> list[str]:
+    for candidate in [wanted] + list(EDITORS):
+        try:
+            argv = shlex.split(candidate)
+        except ValueError:
+            continue
+        if argv and shutil.which(argv[0]):
+            return [shutil.which(argv[0])] + argv[1:]
+    raise Stop("No editor found. Set EDITOR, or install nano.")
+
+
+def edit(wanted: str) -> int:
+    # The editor runs as you, not as root, on a copy; root only checks and installs the result.
+    uid = int(os.environ.get("SUDO_UID") or os.getuid())
+    user = pwd.getpwuid(uid)
+    editor = pick_editor(wanted)
+    work = Path(tempfile.mkdtemp(prefix="wharf-daemon-"))
+    copy = work / "daemon.json"
+    try:
+        before = CONFIG.read_text() if CONFIG.exists() else "{\n}\n"
+        copy.write_text(before)
+        os.chown(work, uid, user.pw_gid)
+        os.chown(copy, uid, user.pw_gid)
+        env = {"HOME": user.pw_dir, "USER": user.pw_name, "LOGNAME": user.pw_name,
+               "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TERM": os.environ.get("TERM", "xterm")}
+        while True:
+            subprocess.run(editor + [str(copy)], user=uid, group=user.pw_gid,
+                           extra_groups=os.getgrouplist(user.pw_name, user.pw_gid), env=env, cwd=str(work))
+            fd = os.open(copy, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd) as f:
+                after = f.read(1024 * 1024)
+            if after == before:
+                say("No changes.")
+                return 0
+            try:
+                install(after)
+                break
+            except Stop as e:
+                say(str(e))
+                if not ask("Edit again?", default=True):
+                    say("Nothing changed.")
+                    return 1
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    restart("Restart Docker now to apply?")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if os.geteuid() != 0:
+        say("wharf-engine changes system settings: run it with sudo.")
+        return 2
+    try:
+        if argv[0] in ("boot", "live-restore", "log-limit") and len(argv) == 2 and argv[1] in ("on", "off"):
+            return set_switch(argv[0], argv[1] == "on")
+        if argv == ["restart"]:
+            return 0 if restart("Restart Docker?") else 1
+        if argv[0] == "edit" and len(argv) <= 2:
+            return edit(argv[1] if len(argv) == 2 else "")
+    except Stop as e:
+        say(str(e))
+        return 1
+    say("usage: wharf-engine boot|live-restore|log-limit on|off · restart · edit [editor]")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

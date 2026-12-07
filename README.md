@@ -58,6 +58,20 @@ uses can be removed one at a time, after a warning that its data goes with it.
 or is stopped by the kernel for using too much memory. A restart loop is
 reported once per ten minutes.
 
+**Settings:** Wharf's own switches, and a card per engine found on this
+machine with what it is set to (storage, logging, cgroups, compose, DNS,
+registries you are signed in to) and the few things worth changing:
+
+- *Docker:* start with the computer or on first use, keep containers running
+  while the engine restarts (live restore), limit each container's log to
+  5 × 10 MB, restart the engine, edit `daemon.json`, and switch context when
+  you have more than one. These need root, so they open a terminal where sudo
+  asks for your password and you can read what happens. `daemon.json` is only
+  replaced after `dockerd --validate` accepts it, the old one is kept as
+  `daemon.json.wharf-bak`, and nothing restarts without asking.
+- *Podman (rootless):* the Docker-compatible socket and the daily auto-update
+  timer. These are your own user units, so no password.
+
 **Right click** a container (in the list, on a project page or in the yard) for
 its actions: open, open its port, follow logs, a shell, restart, stop or start,
 pause, kill, copy name, ID or image, and remove once it is stopped. Right click
@@ -101,6 +115,8 @@ the containers' own labels, never from the panel.
 - `~/.config/omarchy/omarchy-wharf.json`: settings
 - `~/.local/state/omarchy-wharf/projects.json`: where the compose projects it
   has seen live, for the shelf
+- `/etc/docker/daemon.json` and the `docker` / `podman` systemd units: only
+  from the switches in Settings
 
 ## Try it without containers
 

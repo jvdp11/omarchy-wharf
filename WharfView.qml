@@ -73,6 +73,8 @@ Item {
   property string diskRt: ""
   property var disk: null
   property var inventory: null
+  property var engines: null            // Settings: [{rt, name, version, state, summary, switches, facts, actions, contexts, warnings}]
+  property bool enginesBusy: false
   property bool measuring: false
   property string working: ""           // the clean-up or removal that runs
   property int stamp: 0
@@ -167,6 +169,35 @@ Item {
   }
 
   function say(text) { notice = text; noticeTimer.restart() }
+
+  // ---- settings: the engines --------------------------------------------------------
+  function loadEngines() {
+    if (!svc || enginesBusy) return
+    enginesBusy = true
+    svc.query("engine", [], function(r) {
+      root.enginesBusy = false
+      if (r.ok && r.engines) root.engines = r.engines
+    })
+  }
+
+  // Docker's switches need root: they open a terminal where sudo asks. The rest answers here.
+  function engineAnswer(r) {
+    if (r.terminal) { closeRequested(); return }
+    if (!r.ok) svc.actionError = r.error || "failed"
+    loadEngines()
+  }
+  function setEngine(rt, sw) {
+    svc.actionError = ""
+    svc.query("engine-set", [rt, sw.key, sw.on ? "off" : "on"], engineAnswer)
+  }
+  function engineDo(rt, action) {
+    if (action.sure && !sure("engine:" + rt + ":" + action.key)) return
+    svc.query("engine-do", [rt, action.key], engineAnswer)
+  }
+  function useContext(name) {
+    svc.actionError = ""
+    svc.query("engine-context", ["docker", name], function(r) { root.engineAnswer(r); root.svc.refresh() })
+  }
 
   // First click arms, the second one within a few seconds runs it.
   function sure(key) {
@@ -607,6 +638,13 @@ Item {
   }
 
   Timer { id: noticeTimer; interval: 5000; onTriggered: root.notice = "" }
+  Timer {
+    interval: 4000
+    repeat: true
+    triggeredOnStart: true
+    running: root.opened && root.page === "settings"
+    onTriggered: root.loadEngines()
+  }
   Timer { id: confirmTimer; interval: 4000; onTriggered: root.confirm = "" }
   Timer {
     interval: 2500
@@ -874,6 +912,70 @@ Item {
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(2)
+    }
+  }
+
+  // A framed group on the Settings page.
+  component Card: Rectangle {
+    id: card
+    default property alias content: cardColumn.data
+    property color tint: root.fg
+    width: parent ? parent.width : 0
+    implicitHeight: cardColumn.implicitHeight + Style.space(20)
+    radius: Style.cornerRadius
+    color: Qt.alpha(card.tint, 0.04)
+    border.width: 1
+    border.color: Qt.alpha(card.tint, 0.16)
+    Column {
+      id: cardColumn
+      x: Style.space(10)
+      y: Style.space(10)
+      width: parent.width - Style.space(20)
+      spacing: Style.space(6)
+    }
+  }
+
+  // Its heading: mark, name, a quiet note, and a state on the right.
+  component CardTitle: Item {
+    id: cardTitle
+    property string glyph: ""
+    property string title: ""
+    property string note: ""
+    property string badge: ""
+    property color badgeColor: root.liveColor
+    width: parent ? parent.width : 0
+    implicitHeight: cardName.implicitHeight + Style.space(4)
+    Glyph { id: cardGlyph; anchors.left: parent.left; anchors.leftMargin: Style.space(8); anchors.verticalCenter: parent.verticalCenter
+      text: cardTitle.glyph; font.pixelSize: Style.font.body }
+    Text {
+      id: cardName
+      anchors.left: cardGlyph.right
+      anchors.leftMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      text: cardTitle.title
+      color: root.fg
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.subtitle
+      font.bold: true
+      textFormat: Text.PlainText
+    }
+    Caption {
+      anchors.left: cardName.right
+      anchors.leftMargin: Style.space(8)
+      anchors.right: cardBadge.left
+      anchors.rightMargin: Style.space(8)
+      anchors.baseline: cardName.baseline
+      text: cardTitle.note
+    }
+    Row {
+      id: cardBadge
+      visible: cardTitle.badge !== ""
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(6)
+      Rectangle { anchors.verticalCenter: parent.verticalCenter; width: Style.space(7); height: width; radius: width / 2; color: cardTitle.badgeColor }
+      Caption { text: cardTitle.badge.toUpperCase(); color: cardTitle.badgeColor; font.bold: true; font.letterSpacing: 1.2 }
     }
   }
 
@@ -2564,48 +2666,139 @@ Item {
 
         PageHeader { title: "Settings" }
 
-        Toggle {
-          width: parent.width
-          label: "Notifications"
-          description: "When a container crashes, fails its health check, recovers or runs out of memory"
-          checked: root.svc ? root.svc.notify : true
-          foreground: root.fg
-          fontFamily: root.fontFamily
-          onClicked: root.svc.setSetting("notify", !root.svc.notify)
-        }
-        Toggle {
-          width: parent.width
-          label: "Count in the bar"
-          description: "The number of running containers next to the icon"
-          checked: root.svc ? root.svc.barCount : true
-          foreground: root.fg
-          fontFamily: root.fontFamily
-          onClicked: root.svc.setSetting("barCount", !root.svc.barCount)
-        }
-        Toggle {
-          width: parent.width
-          label: "Load in the bar"
-          description: "A small CPU graph next to the icon. Measures every few seconds while containers run, also with the panel closed."
-          checked: root.svc ? root.svc.barLoad : false
-          foreground: root.fg
-          fontFamily: root.fontFamily
-          onClicked: root.svc.setSetting("barLoad", !root.svc.barLoad)
+        Card {
+          CardTitle { glyph: "󰆧"; title: "Wharf"; note: "bar and notifications" }
+          Toggle {
+            width: parent.width
+            label: "Notifications"
+            description: "When a container crashes, fails its health check, recovers or runs out of memory"
+            checked: root.svc ? root.svc.notify : true
+            foreground: root.fg
+            fontFamily: root.fontFamily
+            titleSize: Style.font.body
+            onClicked: root.svc.setSetting("notify", !root.svc.notify)
+          }
+          Toggle {
+            width: parent.width
+            label: "Count in the bar"
+            description: "The number of running containers next to the icon"
+            checked: root.svc ? root.svc.barCount : true
+            foreground: root.fg
+            fontFamily: root.fontFamily
+            titleSize: Style.font.body
+            onClicked: root.svc.setSetting("barCount", !root.svc.barCount)
+          }
+          Toggle {
+            width: parent.width
+            label: "Load in the bar"
+            description: "A small CPU graph next to the icon. Measures every few seconds while containers run, also with the panel closed."
+            checked: root.svc ? root.svc.barLoad : false
+            foreground: root.fg
+            fontFamily: root.fontFamily
+            titleSize: Style.font.body
+            onClicked: root.svc.setSetting("barLoad", !root.svc.barLoad)
+          }
         }
 
-        PanelSeparator { foreground: root.fg }
+        Note {
+          visible: !root.engines
+          width: parent.width
+          text: "Asking the engines…"
+        }
+
+        // One card per engine found on this machine: what it is set to, and what can be changed.
+        Repeater {
+          model: root.page === "settings" && root.engines ? root.engines : []
+          Card {
+            id: engineCard
+            required property var modelData
+            readonly property var e: modelData
+            readonly property bool good: e.ok && ["active", "running", "rootless", "rootful", "remote"].indexOf(e.state) >= 0
+            tint: e.ok ? root.fg : root.accentColor
+
+            CardTitle {
+              glyph: engineCard.e.rt === "docker" ? "󰡨" : "󰏗"
+              title: engineCard.e.name
+              note: engineCard.e.ok ? engineCard.e.version : ""
+              badge: !engineCard.e.ok ? "no answer" : engineCard.e.state === "active" ? "running" : engineCard.e.state
+              badgeColor: engineCard.good ? root.liveColor : root.accentColor
+            }
+            Note { visible: text !== ""; width: parent.width; text: engineCard.e.ok ? engineCard.e.summary : engineCard.e.error || "" }
+            Repeater {
+              model: engineCard.e.warnings || []
+              Note { required property string modelData; width: parent.width; color: root.warnColor; text: modelData }
+            }
+
+            Repeater {
+              model: engineCard.e.switches || []
+              Toggle {
+                required property var modelData
+                width: parent.width
+                label: modelData.label
+                description: modelData.description + (modelData.root ? " · asks for your password" : "")
+                checked: modelData.on
+                foreground: root.fg
+                fontFamily: root.fontFamily
+                titleSize: Style.font.body
+                onClicked: root.setEngine(engineCard.e.rt, modelData)
+              }
+            }
+
+            Column {
+              visible: (engineCard.e.contexts || []).length > 1
+              width: parent.width
+              spacing: Style.space(4)
+              Caption { text: "Talks to" }
+              Flow {
+                width: parent.width
+                spacing: Style.space(4)
+                Repeater {
+                  model: engineCard.e.contexts || []
+                  Btn {
+                    required property var modelData
+                    text: modelData.name
+                    selected: modelData.current
+                    tooltipText: modelData.endpoint
+                    onClicked: if (!modelData.current) root.useContext(modelData.name)
+                  }
+                }
+              }
+            }
+
+            Column {
+              visible: (engineCard.e.facts || []).length > 0
+              width: parent.width
+              topPadding: Style.space(2)
+              spacing: Style.space(2)
+              Repeater {
+                model: engineCard.e.facts || []
+                Fact { required property var modelData; label: modelData.k; value: modelData.v }
+              }
+            }
+
+            Flow {
+              visible: (engineCard.e.actions || []).length > 0
+              width: parent.width
+              topPadding: Style.space(2)
+              spacing: Style.space(6)
+              Repeater {
+                model: engineCard.e.actions || []
+                Btn {
+                  required property var modelData
+                  readonly property string key: "engine:" + engineCard.e.rt + ":" + modelData.key
+                  text: root.confirm === key ? "Sure?" : modelData.label
+                  active: root.confirm === key
+                  onClicked: root.engineDo(engineCard.e.rt, modelData)
+                }
+              }
+            }
+          }
+        }
+
         Head { width: parent.width; text: "KEYS" }
         Note {
           width: parent.width
           text: "↑ ↓ move · ← → fold a project · Enter opens · M or right click for actions · / filters · Esc goes back"
-        }
-        PanelSeparator { foreground: root.fg }
-        Repeater {
-          model: root.svc ? root.svc.runtimes : []
-          Caption {
-            required property var modelData
-            width: parent.width
-            text: modelData.name + " · " + (modelData.ok ? modelData.version : modelData.error)
-          }
         }
       }
 

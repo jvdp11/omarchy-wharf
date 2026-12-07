@@ -18,6 +18,10 @@ nerdctl: they share one command shape) and prints JSON:
     wharf action top <runtime> <id>                 processes inside a container
     wharf action compose <runtime> up|down|pull|build|logs <project>
     wharf action forget <runtime> <project>         drop a remembered project
+    wharf action engine                             what each engine is set to, for Settings
+    wharf action engine-set <runtime> <switch> on|off   Docker's ask for your password in a terminal
+    wharf action engine-do docker restart|edit      in a terminal, as root
+    wharf action engine-context docker <context>    talk to another Docker
     wharf action inventory <runtime>                images and volumes with their sizes
     wharf action rmi <runtime> <image id>           an unused image
     wharf action rmvol <runtime> <volume>           a volume no container uses
@@ -864,6 +868,33 @@ def demo_action(args: list[str]) -> dict:
                     {"name": "blog_mysql", "size": 1.1e9, "links": 1, "project": "blog", "anonymous": False},
                     {"name": "old-experiment_data", "size": 760e6, "links": 0, "project": "old-experiment", "anonymous": False},
                     {"name": "5f" * 32, "size": 48e6, "links": 0, "project": "", "anonymous": True}]}
+    if name == "engine":
+        return {"ok": True, "engines": [
+            {"ok": True, "rt": "docker", "name": "Docker", "version": "29.1.0", "local": True, "state": "active",
+             "summary": "9 containers · 6 running · 42 images", "warnings": [], "contexts": [
+                 {"name": "default", "current": True, "endpoint": "unix:///var/run/docker.sock"},
+                 {"name": "nas", "current": False, "endpoint": "ssh://me@nas"}],
+             "switches": [
+                 {"key": "boot", "label": "Start with the computer", "on": True, "root": True,
+                  "description": "Docker is up as soon as you log in"},
+                 {"key": "live-restore", "label": "Survive an engine restart", "on": False, "root": True,
+                  "description": "Off: restarting or updating Docker stops every container"},
+                 {"key": "log-limit", "label": "Limit log size", "on": True, "root": True,
+                  "description": "Each container keeps at most 5 × 10m of logs"}],
+             "actions": [{"key": "restart", "label": "Restart engine", "sure": True},
+                         {"key": "edit", "label": "Edit daemon.json", "sure": False}],
+             "facts": [{"k": "Storage", "v": "overlayfs · /var/lib/docker"}, {"k": "Logging", "v": "json-file"},
+                       {"k": "Cgroups", "v": "systemd · v2"}, {"k": "Compose", "v": "5.8.1"}, {"k": "Buildx", "v": "0.39.1"},
+                       {"k": "Signed in", "v": "ghcr.io"}, {"k": "Config", "v": "/etc/docker/daemon.json"}]},
+            {"ok": True, "rt": "podman", "name": "Podman", "version": "6.2.1", "local": True, "state": "rootless",
+             "summary": "2 containers · 0 running · 3 images", "warnings": [], "contexts": [], "actions": [],
+             "switches": [
+                 {"key": "socket", "label": "Docker-compatible socket", "on": False, "root": False,
+                  "description": "Off: tools made for Docker, like lazydocker, cannot reach Podman"},
+                 {"key": "auto-update", "label": "Update containers by themselves", "on": False, "root": False,
+                  "description": "Off: images only change when you pull them"}],
+             "facts": [{"k": "Storage", "v": "overlay · /home/me/.local/share/containers/storage"},
+                       {"k": "Network", "v": "netavark"}, {"k": "Cgroups", "v": "systemd · v2"}]}]}
     time.sleep(0.6)
     return {"ok": True, "error": "", "reclaimed": "1.2GB"}
 
@@ -1074,6 +1105,202 @@ def launch_terminal(title: str, cmd: list[str]) -> bool:
     return True
 
 
+# ---- the engines themselves: what they are set to, and the few things worth changing ----
+
+DAEMON_JSON = Path("/etc/docker/daemon.json")
+ENGINE_HELPER = Path(__file__).resolve().parent / "wharf-engine"
+ROOT_SWITCHES = ("boot", "live-restore", "log-limit")           # Docker's: they need root
+USER_UNITS = {"socket": "podman.socket", "auto-update": "podman-auto-update.timer"}
+UNIT_STATES = {"enabled", "enabled-runtime", "disabled", "static", "indirect", "linked", "alias", "generated"}
+HOLD = '"$@"; code=$?; printf "\\n[done, exit %s] Enter closes this window " "$code"; read -r _'
+
+
+def unit_state(unit: str, user: bool = False) -> tuple[str, str]:
+    """(enabled state or "" when there is no such unit, active state)."""
+    base = ["systemctl"] + (["--user"] if user else [])
+    _, enabled, _ = run(base + ["is-enabled", unit], timeout=8)
+    _, active, _ = run(base + ["is-active", unit], timeout=8)
+    enabled = enabled.strip().split("\n")[0]
+    return (enabled if enabled in UNIT_STATES else "", active.strip().split("\n")[0])
+
+
+def read_daemon_json(path: Path = DAEMON_JSON) -> tuple[dict, bool]:
+    """(the settings, readable). A missing file is an empty, readable one."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}, True
+    except (OSError, ValueError):
+        return {}, False
+    return (data, True) if isinstance(data, dict) else ({}, False)
+
+
+def log_limit(driver: str, daemon: dict) -> dict | None:
+    """The log size switch: None for drivers that do not keep files themselves."""
+    opts = daemon.get("log-opts") if isinstance(daemon.get("log-opts"), dict) else {}
+    if driver == "local":               # rotates by itself: 5 files of 20m unless told otherwise
+        return {"on": True, "fixed": True,
+                "text": "Each container keeps at most %s × %s of logs" % (text(opts.get("max-file", 5), 6), text(opts.get("max-size", "20m"), 12))}
+    if driver != "json-file":
+        return None
+    if opts.get("max-size"):
+        return {"on": True, "fixed": False,
+                "text": "Each container keeps at most %s × %s of logs" % (text(opts.get("max-file", 1), 6), text(opts["max-size"], 12))}
+    return {"on": False, "fixed": False, "text": "Off: a container's log grows until the disk is full"}
+
+
+def docker_contexts(rt: Runtime) -> list[dict]:
+    rc, out, _ = run([rt.bin, "context", "ls", "--format", "{{json .}}"], timeout=8)
+    found = []
+    for line in out.splitlines() if rc == 0 else []:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and NAME_RE.match(str(d.get("Name") or "")):
+            found.append({"name": d["Name"], "current": bool(d.get("Current")),
+                          "endpoint": text(d.get("DockerEndpoint"), 120)})
+    return found[:12]
+
+
+def facts_of(pairs) -> list[dict]:
+    return [{"k": k, "v": text(v, 160)} for k, v in pairs if v not in (None, "", [], {})]
+
+
+def docker_engine(rt: Runtime) -> dict:
+    rc, out, err = run([rt.bin, "info", "--format", "{{json .}}"], timeout=15)
+    try:
+        info = json.loads(out) if out.strip() else {}
+    except ValueError:
+        info = {}
+    if not isinstance(info, dict) or not info.get("ServerVersion"):
+        return {"ok": False, "rt": rt.key, "name": rt.name, "error": short_error(err or "no answer", rt.name)}
+    contexts = docker_contexts(rt)
+    current = next((c for c in contexts if c["current"]), {"name": "default", "endpoint": ""})
+    enabled, active = unit_state("docker.service")
+    socket_enabled, _ = unit_state("docker.socket")
+    security = " ".join(str(x) for x in info.get("SecurityOptions") or [])
+    # The switches change this machine's own system service, so they only show for that one.
+    local = (bool(enabled) and "rootless" not in security and not os.environ.get("DOCKER_HOST")
+             and current["endpoint"] in ("", "unix:///var/run/docker.sock", "unix:///run/docker.sock"))
+    daemon, readable = read_daemon_json()
+    driver = str(info.get("LoggingDriver") or "")
+    switches, actions = [], []
+    if local:
+        boot = enabled == "enabled"
+        switches.append({"key": "boot", "label": "Start with the computer", "on": boot, "root": True,
+                         "description": "Docker is up as soon as you log in" if boot
+                         else "Off: Docker starts the first time something asks for it" if socket_enabled == "enabled"
+                         else "Off: Docker only runs after you start it by hand"})
+        live = bool(info.get("LiveRestoreEnabled"))
+        switches.append({"key": "live-restore", "label": "Survive an engine restart", "on": live, "root": True,
+                         "description": "Containers keep running while Docker restarts or updates" if live
+                         else "Off: restarting or updating Docker stops every container"})
+        limit = log_limit(driver, daemon) if readable else None
+        if limit and not limit["fixed"]:
+            switches.append({"key": "log-limit", "label": "Limit log size", "on": limit["on"], "root": True,
+                             "description": limit["text"]})
+        actions = [{"key": "restart", "label": "Restart engine", "sure": True},
+                   {"key": "edit", "label": "Edit daemon.json", "sure": False}]
+    plugins = {str(p.get("Name")): str(p.get("Version") or "").lstrip("v")
+               for p in ((info.get("ClientInfo") or {}).get("Plugins") or []) if isinstance(p, dict)}
+    try:
+        auths = json.loads((Path.home() / ".docker/config.json").read_text()).get("auths") or {}
+        logins = sorted(str(k) for k in auths)[:6] if isinstance(auths, dict) else []
+    except (OSError, ValueError, AttributeError):
+        logins = []
+    mirrors = (info.get("RegistryConfig") or {}).get("Mirrors") or []
+    warnings = [text(w, 200) for w in (info.get("Warnings") or [])[:4]]
+    if local and not readable:
+        warnings.append("daemon.json cannot be read as JSON, so its switches are hidden. Fix it with Edit.")
+    return {
+        "ok": True, "rt": rt.key, "name": rt.name, "version": text(info.get("ServerVersion"), 40),
+        "local": local, "state": active if local else "remote" if current["endpoint"].startswith(("tcp:", "ssh:")) else "running",
+        "summary": "%d containers · %d running · %d images" % (
+            int(info.get("Containers") or 0), int(info.get("ContainersRunning") or 0), int(info.get("Images") or 0)),
+        "switches": switches, "actions": actions, "warnings": warnings,
+        "contexts": contexts if len(contexts) > 1 else [],
+        "facts": facts_of([
+            ("Storage", "%s · %s" % (info.get("Driver") or "?", info.get("DockerRootDir") or "?")),
+            ("Logging", driver),
+            ("Cgroups", "%s · v%s" % (info.get("CgroupDriver") or "?", info.get("CgroupVersion") or "?")),
+            ("Compose", plugins.get("compose")),
+            ("Buildx", plugins.get("buildx")),
+            ("DNS", ", ".join(str(x) for x in daemon.get("dns") or []) if isinstance(daemon.get("dns"), list) else ""),
+            ("Bridge", daemon.get("bip") if isinstance(daemon.get("bip"), str) else ""),
+            ("Mirrors", ", ".join(str(m) for m in mirrors) if isinstance(mirrors, list) else ""),
+            ("Signed in", ", ".join(logins)),
+            ("Endpoint", current["endpoint"] if not local else ""),
+            ("Config", str(DAEMON_JSON) if local and DAEMON_JSON.exists() else ""),
+        ]),
+    }
+
+
+def podman_engine(rt: Runtime) -> dict:
+    rc, out, err = run([rt.bin, "info", "--format", "json"], timeout=15)
+    try:
+        info = json.loads(out) if out.strip() else {}
+    except ValueError:
+        info = {}
+    host, store = (info.get("host") or {}), (info.get("store") or {})
+    if rc != 0 or not isinstance(host, dict) or not isinstance(store, dict):
+        return {"ok": False, "rt": rt.key, "name": rt.name, "error": short_error(err or "no answer", rt.name)}
+    rootless = bool((host.get("security") or {}).get("rootless"))
+    sock = text((host.get("remoteSocket") or {}).get("path"), 120)
+    switches = []
+    if rootless:                         # the user's own units: no password needed
+        enabled, active = unit_state(USER_UNITS["socket"], user=True)
+        if enabled:
+            on = enabled == "enabled" or active == "active"
+            switches.append({"key": "socket", "label": "Docker-compatible socket", "on": on, "root": False,
+                             "description": ("Docker tools can talk to Podman at " + sock) if on
+                             else "Off: tools made for Docker, like lazydocker, cannot reach Podman"})
+        enabled, active = unit_state(USER_UNITS["auto-update"], user=True)
+        if enabled:
+            on = enabled == "enabled"
+            switches.append({"key": "auto-update", "label": "Update containers by themselves", "on": on, "root": False,
+                             "description": "Daily, for containers labelled io.containers.autoupdate" if on
+                             else "Off: images only change when you pull them"})
+    containers = store.get("containerStore") or {}
+    search = (info.get("registries") or {}).get("search") or []
+    return {
+        "ok": True, "rt": rt.key, "name": rt.name, "version": text((info.get("version") or {}).get("Version"), 40),
+        "local": True, "state": "rootless" if rootless else "rootful",
+        "summary": "%d containers · %d running · %d images" % (
+            int(containers.get("number") or 0), int(containers.get("running") or 0),
+            int((store.get("imageStore") or {}).get("number") or 0)),
+        "switches": switches, "actions": [], "warnings": [], "contexts": [],
+        "facts": facts_of([
+            ("Storage", "%s · %s" % (store.get("graphDriverName") or "?", store.get("graphRoot") or "?")),
+            ("Network", host.get("networkBackend")),
+            ("Cgroups", "%s · %s" % (host.get("cgroupManager") or "?", host.get("cgroupVersion") or "?")),
+            ("Registries", ", ".join(str(x) for x in search) if isinstance(search, list) else ""),
+            ("Socket", sock),
+        ]),
+    }
+
+
+def engine_info(rt: Runtime) -> dict:
+    if rt.key == "docker":
+        return docker_engine(rt)
+    if rt.key == "podman":
+        return podman_engine(rt)
+    ok = rt.probe()
+    return {"ok": ok, "rt": rt.key, "name": rt.name, "version": rt.version if ok else "", "error": rt.error,
+            "local": True, "state": "running" if ok else "", "summary": "", "switches": [], "actions": [],
+            "warnings": [], "contexts": [], "facts": []}
+
+
+def engine_terminal(title: str, cmd: list[str]) -> dict:
+    ok = launch_terminal(title, ["sh", "-c", HOLD, "wharf"] + cmd)
+    return {"ok": ok, "terminal": ok, "error": "" if ok else "no terminal launcher found"}
+
+
+def root_helper(*args: str) -> list[str]:
+    """The helper as root, in a terminal where sudo can ask and you can read what it does."""
+    return ["sudo", shutil.which("python3") or "/usr/bin/python3", "-I", str(ENGINE_HELPER)] + list(args)
+
+
 def action(runtimes: list[Runtime], args: list[str]) -> dict:
     if not args:
         raise Refused("no action")
@@ -1206,6 +1433,40 @@ def action(runtimes: list[Runtime], args: list[str]) -> dict:
             raise Refused("usage: rmvol <runtime> <volume>")
         rt = pick_runtime(runtimes, rest[0])
         rc, _, err = run([rt.bin, "volume", "rm", rest[1]], timeout=120)   # a volume in use is refused
+        return {"ok": rc == 0, "error": "" if rc == 0 else short_error(err, rt.name)}
+
+    if name == "engine":
+        if rest:
+            raise Refused("usage: engine")
+        return {"ok": True, "engines": [engine_info(rt) for rt in runtimes]}
+
+    if name == "engine-set":
+        if len(rest) != 3 or rest[2] not in ("on", "off"):
+            raise Refused("usage: engine-set <runtime> <switch> on|off")
+        rt = pick_runtime(runtimes, rest[0])
+        if rt.key == "docker" and rest[1] in ROOT_SWITCHES:
+            return engine_terminal("docker " + rest[1], root_helper(rest[1], rest[2]))
+        if rt.key == "podman" and rest[1] in USER_UNITS:
+            verb = ["enable", "--now"] if rest[2] == "on" else ["disable", "--now"]
+            rc, _, err = run(["systemctl", "--user"] + verb + [USER_UNITS[rest[1]]], timeout=30)
+            return {"ok": rc == 0, "error": "" if rc == 0 else text(err.strip().split("\n")[-1], 160)}
+        raise Refused("unknown switch")
+
+    if name == "engine-do":
+        if len(rest) != 2 or rest[0] != "docker" or rest[1] not in ("restart", "edit"):
+            raise Refused("usage: engine-do docker restart|edit")
+        pick_runtime(runtimes, rest[0])
+        if rest[1] == "restart":
+            return engine_terminal("docker restart", root_helper("restart"))
+        return engine_terminal("daemon.json", root_helper("edit", os.environ.get("VISUAL") or os.environ.get("EDITOR") or ""))
+
+    if name == "engine-context":
+        if len(rest) != 2 or rest[0] != "docker" or not NAME_RE.match(rest[1]):
+            raise Refused("usage: engine-context docker <context>")
+        rt = pick_runtime(runtimes, rest[0])
+        if rest[1] not in [c["name"] for c in docker_contexts(rt)]:
+            raise Refused("unknown context")
+        rc, _, err = run([rt.bin, "context", "use", rest[1]], timeout=15)
         return {"ok": rc == 0, "error": "" if rc == 0 else short_error(err, rt.name)}
 
     if name == "tui":
