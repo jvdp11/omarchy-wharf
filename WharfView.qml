@@ -328,18 +328,21 @@ Item {
     return c.oom ? "out of memory" : c.exitCode === 0 ? "stopped" : "exit " + c.exitCode
   }
 
-  function caption(c) {
-    var parts = []
+  // The line under a name, as columns that line up from row to row.
+  function captionParts(c) {
+    var p = { first: "", second: "", badge: "", image: shortImage(c.image) }
     if (c.state === "running") {
-      if (c.health === "unhealthy" || c.health === "starting") parts.push(c.health)
-      parts.push("up " + svc.span(c.started))
-      if (c.ports.length) parts.push(portText(c))
+      p.first = "up " + svc.span(c.started)
+      if (c.ports.length) p.second = ":" + c.ports[0].host + (c.ports.length > 1 ? "+" + (c.ports.length - 1) : "")
+      if (c.health === "unhealthy" || c.health === "starting") p.badge = c.health
+    } else if (c.state === "restarting") {
+      p.first = "restarting"
+      p.second = c.restarts > 0 ? c.restarts + " times" : ""
     } else {
-      parts.push(stateText(c) + (c.state === "restarting" && c.restarts > 0 ? " · " + c.restarts + " times" : ""))
-      if ((c.state === "exited" || c.state === "dead") && c.finished) parts.push(svc.ago(c.finished))
+      p.first = c.state === "created" ? "new" : c.state === "paused" ? "paused" : c.oom ? "oom killed" : c.exitCode === 0 ? "stopped" : "exit " + c.exitCode
+      if ((c.state === "exited" || c.state === "dead") && c.finished) p.second = svc.ago(c.finished).replace(/ ago$/, "")
     }
-    parts.push(shortImage(c.image))
-    return parts.join(" · ")
+    return p
   }
 
   readonly property var eventGlyphs: ({ started: "󰐊", stopped: "󰓛", crashed: "󰅚", unhealthy: "󰀦", oom: "󰍛", removed: "󰆴", recovered: "󰄬" })
@@ -638,6 +641,7 @@ Item {
     }
   }
 
+  TextMetrics { id: captionMetrics; text: "0"; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
   Timer { id: noticeTimer; interval: 5000; onTriggered: root.notice = "" }
   Timer {
     interval: 4000
@@ -1037,6 +1041,7 @@ Item {
     readonly property bool busy: !!c && root.svc && !!root.svc.busyIds[c.id]
     readonly property bool up: !!c && root.isUp(c)
     readonly property bool live: !!c && !!c.live
+    readonly property var parts: c ? root.captionParts(c) : ({ first: "", second: "", badge: "", image: "" })
     width: parent ? parent.width : 0
     foreground: root.fg
     hasCursor: hover.hovered
@@ -1081,10 +1086,20 @@ Item {
         spacing: Style.space(6)
         BodyText {
           id: rowName
-          width: Math.min(implicitWidth, parent.width - (rowHot.visible ? rowHot.width + parent.spacing : 0))
+          width: Math.min(implicitWidth, parent.width - (rowHot.visible ? rowHot.width + parent.spacing : 0)
+            - (rowBadge.visible ? rowBadge.width + parent.spacing : 0))
           text: row.c ? (row.flat ? row.c.name : root.shortName(row.c, row.g)) : ""
           opacity: row.up ? 1 : 0.7
           elide: Text.ElideMiddle
+        }
+        Caption {
+          id: rowBadge
+          visible: row.parts.badge !== ""
+          anchors.baseline: rowName.baseline
+          text: row.parts.badge.toUpperCase()
+          color: row.parts.badge === "unhealthy" ? root.accentColor : root.warnColor
+          font.bold: true
+          font.letterSpacing: 1.2
         }
         Glyph {
           id: rowHot
@@ -1095,10 +1110,14 @@ Item {
           font.pixelSize: Style.font.body
         }
       }
-      Caption {
+      Row {
+        id: facts
+        readonly property real ch: captionMetrics.advanceWidth      // one character: the font is monospace
         width: parent.width
-        text: row.c ? root.caption(row.c) : ""
-        color: row.c && root.isBad(row.c) ? root.accentColor : root.muted
+        spacing: ch * 2
+        Caption { width: facts.ch * 10; text: row.parts.first; color: row.c && !row.up && root.isBad(row.c) ? root.accentColor : root.muted }
+        Caption { width: facts.ch * 8; text: row.parts.second }
+        Caption { width: Math.max(0, parent.width - facts.ch * 18 - facts.spacing * 2); text: row.parts.image; elide: Text.ElideMiddle }
       }
     }
 
