@@ -6,7 +6,7 @@
 # Draws WharfView in a plain floating window, the way `omarchy agent look plugin`
 # draws a bar widget. Properties are set on the view; "show=<id>" and
 # "project=<key>" open a container or a project the way a click would;
-# "menu=<n>" and "menuProject=1" open a right-click menu.
+# "menu=<n>" and "menuProject=<n>" (from 1) open a right-click menu.
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=/tmp/wharf-look.png wait=4 sets="{}" demo=1
@@ -69,7 +69,7 @@ ShellRoot {
           if (key === "show") view.show(service.groups[0].containers[sets[key]].id)   // show=<n>: the nth container of the first project
           else if (key === "project") view.showProject(sets[key])
           else if (key === "menu") view.openMenu("container", service.groups[0].containers[sets[key]].id, view, 150, 330)   // menu=<n>: its right-click menu
-          else if (key === "menuProject") view.openMenu("project", service.groups[0].key, view, 150, 330)
+          else if (key === "menuProject") view.openMenu("project", service.groups[Math.max(0, sets[key] - 1)].key, view, 150, 330)
           else if (key === "hover") view.hovered = { c: service.groups[0].containers[1], g: service.groups[0] }
           else if (key in view) view[key] = sets[key]
           else console.log("LOOK_ERROR no property " + key)

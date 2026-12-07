@@ -61,8 +61,9 @@ reported once per ten minutes.
 **Right click** a container (in the list, on a project page or in the yard) for
 its actions: open, open its port, follow logs, a shell, restart, stop or start,
 pause, kill, copy name, ID or image, and remove once it is stopped. Right click
-a project for up, restart, stop, down, logs, pull, rebuild and its folder. Kill,
-Down and Remove ask once more in the menu.
+a project for up, restart, stop, down, logs, pull, rebuild, its folder, and
+removing its stopped containers (volumes stay). Kill, Down and Remove ask once
+more in the menu.
 
 **Keys:** arrows move, left and right fold a project, Enter opens, `M` opens the
 menu of the selected row, `/` filters, Esc goes back.

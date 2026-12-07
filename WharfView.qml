@@ -544,6 +544,11 @@ Item {
       if (g.compose) { add("composeLogs", "Follow logs"); add("pull", "Pull images"); add("build", "Rebuild") }
       if (g.workdir) add("folder", "Open folder")
       if (!g.standalone) add("copyProject", "Copy name")
+      var gone = g.containers.filter(function(x) { return !root.isUp(x) }).length
+      if (gone > 0) {
+        line()
+        add("removeStopped", gone === g.containers.length ? (gone === 1 ? "Remove" : "Remove all " + gone) : "Remove " + gone + " stopped", true)
+      }
     }
     while (out.length > 0 && out[out.length - 1].line) out.pop()
     return out
@@ -595,6 +600,10 @@ Item {
     }
     else if (key === "folder") { svc.openPath(g.workdir); closeRequested() }
     else if (key === "copyProject") { svc.copy(g.name); say("Copied name") }
+    else if (key === "removeStopped") {
+      var label = g.name, dead = ids(g, function(x) { return !root.isUp(x) })
+      svc.act("remove", g.rt, dead, function(r) { if (r.ok) root.say("Removed " + dead.length + " from " + label) })
+    }
   }
 
   Timer { id: noticeTimer; interval: 5000; onTriggered: root.notice = "" }
