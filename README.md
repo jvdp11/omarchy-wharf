@@ -5,7 +5,9 @@
 trouble, what it costs, and the handful of things you do to containers all day,
 without opening a terminal first.
 
-[Install](#install) · [Features](#features) · [Right click and keys](#right-click-and-keys) · [Settings](#settings) · [What it changes](#what-it-changes)
+[Install](#install) · [Features](#features) · [Right click and keys](#right-click-and-keys) · [Settings](#settings) · [Privileges and network](#privileges-and-network) · [Remove](#remove)
+
+`developer-tools` · `bar` · `quickshell` · `system` · `docker` · `podman` · `containers`
 
 <img src="preview.png" width="460" alt="The Wharf panel: a yard of container blocks, CPU and memory graphs, compose projects with their containers, the shelf and recent events">
 
@@ -102,10 +104,17 @@ Podman's switches are your own user units, so they need no password.
 
 ## Install
 
-Not published yet. From a local checkout:
+```bash
+omarchy plugin add https://github.com/jvdp11/omarchy-wharf --enable
+```
+
+That is all: it finds the runtimes you have. Nothing is installed outside the
+plugin folder, and no root is needed.
+
+To work on it from a checkout instead:
 
 ```bash
-git clone git@github.com:jvdp11/omarchy-wharf.git
+git clone https://github.com/jvdp11/omarchy-wharf
 ln -s "$PWD/omarchy-wharf" ~/.config/omarchy/plugins/jvdp.wharf
 omarchy bar put jvdp.wharf --section right
 ```
@@ -127,6 +136,33 @@ never from the panel.
 | `~/.config/omarchy/omarchy-wharf.json` | Settings |
 | `~/.local/state/omarchy-wharf/projects.json` | Where the compose projects it has seen live, for the shelf |
 | `/etc/docker/daemon.json`, the `docker` and `podman` systemd units | Only from the switches in Settings |
+
+## Privileges and network
+
+- **Network:** none. Wharf talks only to the container CLIs on this machine. It
+  downloads nothing, has no telemetry, and opens `http://localhost:<port>` in
+  your browser only when you click a port. Pull and Rebuild are your runtime
+  fetching images, in a terminal you can read.
+- **Root:** not needed to install or use it. Nothing is installed as root: no
+  helper, no service, no sudoers or polkit rule.
+- **`sudo`, only when you flip a Docker engine switch in Settings:** a terminal
+  opens and runs `sudo python3 -I bin/wharf-engine <switch> on|off` (or
+  `restart`, or `edit`). That script is about 250 lines and does only this:
+  enable or disable `docker.service` with `systemctl`, change `live-restore`
+  or the log limit in `/etc/docker/daemon.json`, reload or restart Docker
+  after asking, and let you edit `daemon.json` with the editor running as you,
+  not as root. Every new `daemon.json` must pass `dockerd --validate` first.
+- **`systemctl --user`, without a password:** Podman's socket and auto-update
+  timer, from their switches in Settings.
+- **What it reads:** `docker`/`podman`/`nerdctl` output (containers, stats,
+  events, logs, inspect), `/etc/docker/daemon.json`, the names of the
+  registries in `~/.docker/config.json` (never the credentials), and, while the
+  panel is open, the command lines of your own `docker`/`podman` processes to
+  show work in progress.
+- **Text from containers** (names, labels, logs, environment) is treated as
+  untrusted: shown as plain text, bounded in length, and never part of a shell
+  command. Container IDs and names are checked against a pattern before they
+  reach a runtime.
 
 ## Try it without containers
 
@@ -153,6 +189,10 @@ omarchy plugin remove jvdp.wharf
 rm ~/.config/omarchy/omarchy-wharf.json
 rm -r ~/.local/state/omarchy-wharf
 ```
+
+If you changed Docker's settings through Wharf, they stay as you set them. The
+previous `daemon.json` is next to it as `/etc/docker/daemon.json.wharf-bak`;
+delete it with `sudo rm` when you no longer want it.
 
 ## License
 
